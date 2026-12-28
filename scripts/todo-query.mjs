@@ -7,12 +7,11 @@
  * Usage:
  *   node scripts/todo-query.mjs next
  *   node scripts/todo-query.mjs open [--plan NNN]
- *   node scripts/todo-query.mjs sweep
  *   node scripts/todo-query.mjs mark --line N[,N…] [--auto-verified]
  *   node scripts/todo-query.mjs append --from <file>
  *   node scripts/todo-query.mjs sync --plan NNN
  *   node scripts/todo-query.mjs sync --merged
- *   (add --json to next / open / sweep)
+ *   (add --json to next / open)
  *
  * Exit: 0 on success, 1 when the file is missing, no sections parse, or
  * `mark` is asked to flip a line that isn't currently `[ ]`.
@@ -25,9 +24,7 @@ import { findOpenPlan } from './lib/plan-paths.mjs'
 import {
   isTodoFooterLine,
   splitPlanSections,
-  isDeferredBlocked,
-  checkboxStats,
-  isFullyDone
+  checkboxStats
 } from './lib/todo-parse.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -162,63 +159,6 @@ function cmdOpen() {
       console.log(`  ${item.line}: ${item.text}`)
     }
   }
-}
-
-function tryExecFile(cmd, cmdArgs) {
-  try {
-    return execFileSync(cmd, cmdArgs, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-  } catch {
-    return ''
-  }
-}
-
-function hasGh() {
-  try {
-    execFileSync('gh', ['--version'], { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-function cmdSweep() {
-  const { raw } = readTodo()
-  const { sections } = splitPlanSections(raw)
-  if (!sections.length) fail('no ### Plan sections parsed from .claude/todo.md')
-
-  const candidates = sections.filter(s => isFullyDone(s.full))
-  const deferred = sections.filter(s => isDeferredBlocked(s.full) && checkboxStats(s.full).open === 0)
-  const ghAvailable = hasGh()
-
-  const results = candidates.map(s => {
-    const num = planNumberFromHeading(s.heading)
-    const gitHits = num ? tryExecFile('git', ['log', '--oneline', '-i', `--grep=${num}`]) : ''
-    const prHits = num && ghAvailable ? tryExecFile('gh', ['pr', 'list', '--state', 'merged', '--search', num]) : ''
-    const verified = Boolean(gitHits || prHits)
-    return {
-      heading: s.heading,
-      plan: planPathFromHeading(s.heading),
-      status: verified ? 'verified' : 'unverifiable',
-      gitHits: gitHits ? gitHits.split('\n').length : 0,
-      prHits: prHits ? prHits.split('\n').length : 0
-    }
-  })
-
-  if (asJson) {
-    console.log(JSON.stringify({ ghAvailable, deferredSkipped: deferred.length, results }, null, 2))
-    return
-  }
-
-  if (!results.length) {
-    console.log('TODO_QUERY: no all-[x] sections to sweep')
-    if (deferred.length) console.log(`  (${deferred.length} deferred section(s) excluded)`)
-    return
-  }
-
-  for (const r of results) {
-    console.log(`${r.status.toUpperCase()}: ${r.heading}`)
-  }
-  if (deferred.length) console.log(`(${deferred.length} deferred section(s) excluded)`)
 }
 
 function cmdMark() {
@@ -564,9 +504,6 @@ switch (subcommand) {
   case 'open':
     cmdOpen()
     break
-  case 'sweep':
-    cmdSweep()
-    break
   case 'mark':
     cmdMark()
     break
@@ -577,5 +514,5 @@ switch (subcommand) {
     cmdSync()
     break
   default:
-    fail(`unknown subcommand "${subcommand ?? ''}" — expected next | open | sweep | mark | append | sync`)
+    fail(`unknown subcommand "${subcommand ?? ''}" — expected next | open | mark | append | sync`)
 }

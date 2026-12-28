@@ -2,7 +2,7 @@
  * The first scan of an existing project: what shared pieces it already has, written once as a registry draft and a debt
  * baseline, so the reuse checks start from the project as it is.
  *
- *   node scripts/reuse-scan.mjs [--write] [--config <json file>]
+ *   node scripts/reuse-scan.mjs [--write] [--new-kinds <prefix>] [--config <json file>]
  *
  * Lists the shared components (component and logic files under `reuse.sharedDirs`), the engine classes
  * (`reuse.enginePrefix` classes of `reuse.globalStylesheet`) and the tokens by kind (`styleqa.tokenFiles` and the
@@ -13,6 +13,8 @@
  *   - the debt baseline (`paths.debtBaseline`) is written from every check's counts() when the file is missing or holds
  *     no counts yet (the empty seed). A baseline that has counts is never touched; it only goes down
  *     (node scripts/debt-baseline.mjs --lower).
+ *   - with --new-kinds <prefix>, a baseline that has counts also gets every kind starting with the prefix that it does
+ *     not list yet, at its current count (a check or its settings just switched on: old drift is counted, never blocking).
  * Prints one `SCAN:` line with what was written. --config is a JSON object laid over the settings (tests): `reuse`,
  * `styleqa` and the kit-checks keys.
  */
@@ -125,8 +127,10 @@ export function draftText(found, current, date) {
 
 export async function main(argv = process.argv.slice(2), root = process.cwd(), print = (l) => console.log(l)) {
   const ci = argv.indexOf('--config')
-  const bad = argv.filter((a, i) => a !== '--write' && a !== '--config' && !(ci >= 0 && i === ci + 1))
-  if (bad.length || (ci >= 0 && !argv[ci + 1])) {
+  const ni = argv.indexOf('--new-kinds')
+  const newKinds = ni >= 0 ? argv[ni + 1] : null
+  const bad = argv.filter((a, i) => !['--write', '--config', '--new-kinds'].includes(a) && !(ci >= 0 && i === ci + 1) && !(ni >= 0 && i === ni + 1))
+  if (bad.length || (ci >= 0 && !argv[ci + 1]) || (ni >= 0 && !newKinds)) {
     print(`SCAN: refused — unknown argument ${bad[0] ?? '--config (needs a file)'}`)
     print('usage: node scripts/reuse-scan.mjs [--write] [--config <json file>]')
     return 2
@@ -152,14 +156,23 @@ export async function main(argv = process.argv.slice(2), root = process.cwd(), p
     const config = loadConfig(root, ci >= 0 ? argv[ci + 1] : null)
     const baseAbs = join(root, config.debtBaseline)
     const old = existsSync(baseAbs) ? readBaseline(root, config.debtBaseline) : null
-    if (old === null || Object.keys(old.counts).length === 0) {
+    const empty = old === null || Object.keys(old.counts).length === 0
+    if (empty || newKinds) {
       const checks = await loadChecks()
       const counts = await collectCounts(checks, { root, base: null, plan: null, planText: null, items: null, config, note: () => {} })
       // An empty seed stays as it is when nothing is counted (a kind at zero is the same as no kind).
       const counted = Object.fromEntries(Object.entries(counts).filter(([, k]) => k.total > 0))
-      if (old === null || Object.keys(counted).length) {
+      const sum = (c) => Object.values(c).reduce((n, k) => n + k.total, 0)
+      if (!empty) {
+        const added = Object.fromEntries(Object.entries(counted).filter(([k]) => k.startsWith(newKinds) && !Object.hasOwn(old.counts, k)))
+        if (Object.keys(added).length) {
+          const all = Object.fromEntries(Object.entries({ ...old.counts, ...added }).sort(([a], [b]) => a.localeCompare(b)))
+          writeBaseline(root, config.debtBaseline, all)
+          wrote.push(`${config.debtBaseline} (${Object.keys(added).length} new kinds, ${sum(added)} counted)`)
+        }
+      } else if (old === null || Object.keys(counted).length) {
         writeBaseline(root, config.debtBaseline, counted)
-        wrote.push(`${config.debtBaseline} (${Object.keys(counted).length} kinds, ${Object.values(counted).reduce((n, k) => n + k.total, 0)} counted)`)
+        wrote.push(`${config.debtBaseline} (${Object.keys(counted).length} kinds, ${sum(counted)} counted)`)
       }
     }
     print(wrote.length ? `SCAN: wrote ${wrote.join(' and ')}` : 'SCAN: nothing written (the registry and the baseline are already there)')

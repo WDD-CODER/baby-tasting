@@ -1,9 +1,9 @@
 # Agent roles — the contract every role agent follows
 
-Each role agent (`.claude/agents/orch-*.md`, `.claude/agents/plan-reviewer.md`) has one job: the builder writes, the
-reviewer or the finders look for problems, the verifier confirms them, the UI validator checks `[ui]` cards. They are
-separate so that no agent grades its own work, and pinned so that a run always uses the model its config names.
-`scripts/run-plans.mjs` runs the builder and the reviewer; `/review-it` (the default `/ship` review) runs the finders
+Each role agent (`.claude/agents/orch-*.md`, `.claude/agents/run-tester.md`) has one job: the builder writes, the tester
+uses the finished work, the finders look for problems, the verifier confirms them, the UI validator checks `[ui]` cards.
+They are separate so that no agent grades its own work, and pinned so that a run always uses the model its config names.
+`scripts/run-plans.mjs` runs the builder and the tester; `/review-it` (the default `/ship` review) runs the finders
 and the verifier. Model tiers and escalation: `docs/agent/model-routing.md`.
 
 ## Shared rules (every role agent)
@@ -22,22 +22,18 @@ and the verifier. Model tiers and escalation: `docs/agent/model-routing.md`.
    when any kept problem is `blocker` or `major`. The validator computes it and rejects a result that disagrees.
 7. **Only commands off the deny list** (below). Delete a scratch file with
    `node -e "require('fs').rmSync('<file>')"` inside your own worktree or the OS temp folder only.
-8. **Long output goes to a file.** Redirect it and read the tail; never start a process that keeps running after
-   your step.
+8. **Long output goes to a file in the OS temp folder.** Redirect it there (`> "${TMPDIR:-$TEMP}/<name>.log"`) and read
+   the tail; never beside the project (`../x.log`). Never start a process that keeps running after your step.
 9. **Seen but not fixed.** A defect you notice outside your job is never free text: add a `decisions` entry that starts
    with `seen:` and names `file:line` (or the page and the steps to see it). A choice the plan did not settle
    (behaviour, wording, a new dialog) starts with `behaviour:`; user-facing behaviour the job takes away is
    `removes: <what users lose> — reverse: <how>`. Those three kinds are the whole of `decisions`: anything else
    (evidence, a rerun, "checked X, fine") goes in your result's own fields — it is dropped from `decisions` and
-   only counted. The Human grades them in one reply (`docs/agent/decision-review.md`).
+   only counted. The Human sees them once (`docs/agent/decision-review.md`).
 10. **At most 5 items per agent.** An agent that checks a list of items (the UI validator's cards, the verifier's
     candidates) gets at most 5 of them; a longer list goes to further fresh agents, one batch each.
-11. **Lessons from earlier runs.** A role's task may carry `LESSONS` (the role's own file under
-    `docs/brain/agent-lessons/` — facts a script wrote from earlier runs) and `RULES` (the matching section of
-    `docs/brain/agent-rules.md`: `checkers` for the finders and the verifier, `ui`; the builder reads its `builder`
-    section itself), each a JSON array of lines (`[]` when there is none). Read `LESSONS` first, as the first numbered
-    step of your agent file says. They never replace the plan or the rules. The Planner's own file,
-    `agent-lessons/planner.md`, is read by `/plan`'s Architect + PM review. A role never writes a lesson file.
+11. **Lessons.** A role's task may carry `LESSONS`: the kit's lines for that role (`docs/agent/kit-lessons/<role>.md`),
+    written only after the Human's yes. They never replace the plan or the rules, and a role never writes them.
 
 ### Deny list
 
@@ -54,7 +50,7 @@ Common fields: `role` (the agent name), `model`, `effort`, optional `decisions` 
 | --- | --- | --- |
 | `orch-builder` | `status: built\|blocked\|ESCALATE`, `branch`, `summary`, `evidence[]` (non-empty when built), `blocker` (when not built), optional `ask` (below) | — |
 | `orch-check-plan`, `-bugs`, `-rules`, `orch-security` | `problems[]`: `{id, file, line, rule, reasoning, severity}` | no `blocker` / `major` problem |
-| `plan-reviewer` | the finder fields above plus `verdict: PASS\|STOP` | `verdict` and `pass`: STOP when any problem is `blocker` / `major` |
+| `run-tester` | `checked[]`: `{plan, item?, what, ran, result}`, and the finder fields above; each problem has its script `.run-tester/<id>.mjs` | the faults whose script fails again when the run repeats it — its `verdict` is never read |
 | `orch-verify` | `verdicts[]`: `{id, verdict: keep\|refuted, confidence: 0–100, refutation?, severity}` (`refutation` when refuted) | no kept `blocker` / `major` with confidence ≥ 80 |
 | `orch-ui` | `cards[]`: `{card, status: pass\|fail\|plan-drift, screenshots[]}` | every card `pass` |
 
@@ -69,10 +65,6 @@ Human-only. For `scope`, an option `approved: <path>, <path>` adds those paths t
 that starts `park:` leaves the plan parked. The run writes the ask file and, once answered, resumes the plan with the
 answer as `ANSWER` in the task (`docs/agent/orchestrator.md` "Asks").
 
-`plan-reviewer` is the single reviewer of `run-plans.mjs`: one agent reads the plan's criteria, the diff and the gate
-receipt, and returns the finder schema with a `verdict`. It replaces the checker pipeline in `/ship` only when
-`review.ship` is set to `reviewer`.
-
 Severity: `blocker` (wrong result, data loss, a security hole, a broken build), `major` (a requirement of the plan not
 met, a real bug on a likely path), `minor` (a real but unlikely or cosmetic defect), `nit` (style). Only `blocker` and
 `major` fail a result.
@@ -86,7 +78,7 @@ Used by `/review-it`, which `/ship` runs while `review.ship` is `checkers`.
    in changed lines), `orch-check-rules` (the hard rules in `AGENTS.md` and the project standards).
    `orch-security` runs too when the diff touches a sensitive path (the project's `security.sensitivePaths`, auth,
    guards, secrets handling); otherwise it is skipped.
-2. **Verifier** (`orch-verify`) gets every candidate and tries to refute it against the code. It drops a candidate
+2. **Verifier** (`orch-verify`) runs only when a finder reported a `blocker` or `major`. It gets every candidate and tries to refute it against the code. It drops a candidate
    only with a concrete refutation (`file:line` or a command result that shows the claim is wrong). A candidate it
    cannot refute is kept, with a confidence 0–100. It also gets `GATE` (the gate results with a 20-line tail):
    evidence for keeping or refuting, never a verdict on pass.

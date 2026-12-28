@@ -73,6 +73,37 @@ export function compare(current, baseline) {
 }
 
 /**
+ * The raised kinds split by who added the debt: `own` when the branch's tree counts more than its base's tree (the
+ * diff added it; `files` narrowed to the paths whose count rose against the base), `inherited` when the base already
+ * counted as much (earlier merges into the base raised it; the branch only carries it). `before` is normalized counts
+ * of the base tree. A plan's gate fails only on `own`.
+ */
+export function splitRaised(raised, current, before) {
+  const own = []
+  const inherited = []
+  for (const r of raised) {
+    const b = before?.[r.kind]?.total ?? 0
+    if (r.now > b) {
+      const was = before?.[r.kind]?.files ?? {}
+      const files = Object.entries(current[r.kind]?.files ?? {}).filter(([f, n]) => n > (Number(was[f]) || 0)).map(([f]) => f)
+      own.push({ ...r, base: b, files })
+    } else inherited.push({ ...r, base: b })
+  }
+  return { own, inherited }
+}
+
+/** The `--paydown` lines: per kind its total (and the baseline's), then its `top` files with the most, largest first. */
+export function paydownLines(current, baseline, top = 10) {
+  const lines = []
+  const kinds = Object.entries(current).sort(([, a], [, b]) => b.total - a.total)
+  for (const [kind, k] of kinds) {
+    lines.push(`KIT_PAYDOWN: ${kind} ${k.total} (baseline ${totalOf(baseline, kind)})`)
+    for (const [file, n] of Object.entries(k.files).sort(([fa, a], [fb, b]) => b - a || fa.localeCompare(fb)).slice(0, top)) lines.push(`  ${n}  ${file}`)
+  }
+  return lines
+}
+
+/**
  * The baseline after `--add-kind <kind>`: the kind joins at its current counts (zero when no check counts it yet).
  * Throws, writing nothing, for a kind the baseline already has.
  */

@@ -9,7 +9,9 @@
  *   L1 horizontal page scroll · L2 clipped element, no scrollable ancestor · L3 cut text without an ellipsis ·
  *   L4 overlap > 4px where neither box contains the other · L5 a broken `oneRow` page · L6 a rail with a cut sliver, or
  *   with no scroll-snap at phone width · U1 native-looking control · T1/T2/T3 colour / font-size / radius off the
- *   tokens · G5 tap target (24×24; 44px tall for a primary action on touch).
+ *   tokens · G5 tap target (24×24; 44px tall for a primary action on touch). At the phone width (opts.phone) also
+ *   P1 a tap target under 44px (either side) · P2 more than 2 action buttons visible in one row. Content wider than the
+ *   screen is L1.
  *
  * An element record: { i, parent, tag, selector, component, rect: { left, top, right, bottom }, display, position,
  * flexDirection, overflowX, overflowY, scrollWidth, clientWidth, scrollHeight, clientHeight, textOverflow, hasText,
@@ -22,6 +24,8 @@
 export const OVERLAP_PX = 4
 export const MIN_TAP = 24
 export const MIN_PRIMARY_TAP = 44
+export const PHONE_TAP = 44
+export const MAX_ROW_ACTIONS = 2
 export const PHONE_MAX = 620
 const TOL = 1
 
@@ -250,6 +254,25 @@ function g5(rec, _direction, out, opts) {
   }
 }
 
+/** P1 / P2 — at the phone width: a tap target under 44px, and more than 2 action buttons visible in one row. */
+function phoneLayout(rec, _direction, out) {
+  const rows = new Map()
+  for (const e of rec.elements) {
+    if (!visible(e) || !e.interactive) continue
+    const [W, H] = [w(e.rect), h(e.rect)]
+    // A target already under 24px is G5's: one finding per target.
+    if ((W < PHONE_TAP || H < PHONE_TAP) && W >= MIN_TAP && H >= MIN_TAP) out.push(finding('P1', e, 'size', `tap target ${Math.round(W)}×${Math.round(H)}px is under ${PHONE_TAP}px at the phone width`))
+    if (e.tag === 'button') {
+      const key = `${e.parent}|${Math.round(e.rect.top / 8)}`
+      if (!rows.has(key)) rows.set(key, [])
+      rows.get(key).push(e)
+    }
+  }
+  for (const list of rows.values()) {
+    if (list.length > MAX_ROW_ACTIONS) out.push(finding('P2', list[0], 'row', `${list.length} action buttons in one row at the phone width — at most ${MAX_ROW_ACTIONS}; collapse the rest into one menu`))
+  }
+}
+
 /**
  * The checks on one recorded page. opts: { direction: 'ltr'|'rtl', oneRow, touch, tokens: { color: Set<string>,
  * fontSize: Set<number>, radius: Set<number> } | null }. → { findings, rails, notes }.
@@ -267,6 +290,7 @@ export function measure(rec, opts = {}) {
   u1(rec, direction, out)
   const notes = tokenChecks(rec, direction, out, opts)
   g5(rec, direction, out, opts)
+  if (opts.phone) phoneLayout(rec, direction, out)
   return { findings: out, rails, notes }
 }
 
@@ -359,7 +383,8 @@ export function collectPage(opts) {
   document.body.appendChild(probe)
   for (const n of names) {
     for (const [kind, prefix] of Object.entries(opts.tokenPrefixes ?? {})) {
-      if (!prefix || !n.startsWith(prefix)) continue
+      // Only the kinds the measure compares; shadow, blur and spacing prefixes are for other checks.
+      if (!prefix || !n.startsWith(prefix) || !tokens[kind]) continue
       const v = getComputedStyle(document.documentElement).getPropertyValue(n).trim()
       if (!v) continue
       if (kind === 'color') {

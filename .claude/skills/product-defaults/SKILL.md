@@ -1,7 +1,7 @@
 ---
 name: default
 description: Product defaults for baby-tasting — make, turn on, turn off or list a default (a behaviour every plan must keep), and record the Human's repeated remarks so a repeat is offered as a default. Use when the Human says "make this a default", "this should always…", "default on <id>", "default off <id>", "default yes <id>", "default no <id>", types /default, or corrects how something should look or behave in a way meant to hold beyond one spot ("not a scroll bar here — use the guide arrows").
-allowed-tools: Read, Grep, Glob, Bash(node scripts/product-defaults.mjs *), Bash(node scripts/inventory.mjs *)
+allowed-tools: Read, Grep, Glob, Bash(node scripts/product-defaults.mjs *), Bash(node scripts/inventory.mjs *), Bash(node scripts/decision-log.mjs note --design *)
 ---
 
 # /default — product defaults
@@ -25,6 +25,19 @@ container, form, list, page — not a one-off fix). Record it at once, before yo
   `You asked for this <n> times: <the rule, one sentence>. Make it a default?` and the replies
   `default yes <id>` ⏎ · `default no <id>` ⏎.
 - `already a default` → nothing to offer.
+
+### A design correction about a shared piece
+
+"Same as X", "use the shared dropdown", a `✗` on a design choice: when it is about a family of
+`docs/brain/component-families.md`, record it with the family instead of a tag:
+
+`node scripts/decision-log.mjs note --design --family <family-id> --text "<the Human's words, one line>"`
+
+- `DEFAULTS: suggest design-<family> …` with `REGISTRY: proposed …` → show both lines (the default and the proposed
+  `when:` line) and the two replies. Write neither before the Human's reply.
+- On `default yes design-<family>`: write the default (section 2, id `design-<family>`), then add the shown line:
+  `node scripts/decision-log.mjs note --design --family <family-id> --accept-when "<the proposed line>"`.
+- On `default no design-<family>`: section 3.
 
 ## 2. `default yes <id>`, "make this a default: <rule>", `/default <rule>`
 

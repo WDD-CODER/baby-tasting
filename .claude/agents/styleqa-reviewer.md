@@ -34,6 +34,16 @@ Exactly one file: the queue's `reviewFile` (under the output folder's `review/` 
 - At most 6 findings per state; "no findings" is valid: write `{ "findings": [] }`.
 - Report only what is visible. Never guess a cause in code. Never report below 70 confidence.
 
+## Visual-check mode (the queue says `"mode": "visual-check"`)
+
+A run's one look at the pages a plan changed: `entries` of up to 2 pages (each entry has `page`), one shot per width.
+
+- Each entry has `breakpoint` and `layout`: the family's layout lines for that breakpoint (`<family> <breakpoint>: <how it must look>`).
+  A page that does not follow its line is a finding titled `wrong layout at <breakpoint>`.
+- `severity` is `clear mismatch` (wrong family, an unstyled control, a colour or spacing off the theme, a wrong layout) or `note` (anything else
+  worth saying). Report a `clear mismatch` only when you are sure; when unsure it is a `note` or nothing. Never more than 6 findings in all.
+- Everything else (the file, `shot` copied unchanged, no code, no other folder) is as above.
+
 ## Return
 
 One line: `styleqa-reviewer <slug>: <n> findings, <m> images read`. Nothing else after it.

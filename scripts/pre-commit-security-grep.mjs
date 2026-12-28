@@ -21,6 +21,10 @@ const LOG_CALL = /\bconsole\.log\s*\(|\bLoggingService\b|\.log\s*\(/
 // The marker counts only inside a comment (`//`, `/*`, `<!--`), never inside a string literal.
 const ALLOW = /(?:\/\/|\/\*|<!--)\s*security-grep-allow:\s*(.*?)\s*(?:\*\/|-->)?\s*$/
 const MIN_REASON = 10
+const TYPED = new RegExp(
+  // after a keyword any type; at the start of a line (a class field) a plain one, so `next: (res) => {` is not a type
+  String.raw`(?:\b(?:const|let|var|private|protected|public|static|readonly)\s+(NAME)\s*[!?]?\s*:(?:=>|\{[^{}]*\}|[^=;{}])*|^\s*(?!default\b)(NAME)\s*[!?]?\s*:(?:[\w$.[\]|& ]|<[^=;]*>)+)=(?![=>])\s*(.+)$`.replaceAll('NAME', String.raw`[A-Za-z_$][\w$]*`),
+)
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // The rules, each marked with its RULE id so a hit can name the line of this file that holds it.
@@ -55,8 +59,10 @@ export function scanGuardText(text, file) {
   const carriers = new Set()
   lines.forEach((line, i) => {
     // A variable assigned from a likely-PII expression carries the value to a later log call in the same file.
-    const assign = /(?:\b(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])\s*(.+)$/.exec(line)
-    if (assign && !LOG_CALL.test(line) && PII_NAMES.test(assign[2])) carriers.add(assign[1])
+    // With a type (`const t: string = …`, a class field) the name stands before the colon.
+    const typed = TYPED.exec(line)
+    const [, name, value] = typed ? [0, typed[1] ?? typed[2], typed[3]] : /([A-Za-z_$][\w$]*)\s*=(?![=>])\s*(.+)$/.exec(line) ?? []
+    if (name && !LOG_CALL.test(line) && PII_NAMES.test(value)) carriers.add(name)
     const hit = (id) => {
       // The marker excuses a PII log only; an unsanitized innerHTML has no exception.
       if (id === 'pii-log' && allowReason(line)) return
@@ -67,7 +73,7 @@ export function scanGuardText(text, file) {
       if (!/DomSanitizer|bypassSecurityTrustHtml|sanitize/.test(nearby)) hit('inner-html')
     }
     if (LOG_CALL.test(line)) {
-      const carried = [...carriers].some((name) => new RegExp(`(^|[^\\w$.])${escapeRe(name)}(?![\\w$])`).test(line.replace(/^.*?\.log\s*\(|^.*?LoggingService/, '')))
+      const carried = [...carriers].some((name) => new RegExp(`(^|[^\\w$.]|\\bthis\\.)${escapeRe(name)}(?![\\w$])`).test(line.replace(/^.*?\.log\s*\(|^.*?LoggingService/, '')))
       if (PII_NAMES.test(line) || carried) hit('pii-log')
     }
   })

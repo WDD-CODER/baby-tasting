@@ -18,11 +18,13 @@
  * Commands are run without a shell: `node …` with this node, `npm|pnpm run <script>` with the package manager (through
  * the shell on Windows only, where it is a .cmd shim; a script name is letters, digits and `:_-`).
  */
-import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync, rmSync, mkdtempSync, readdirSync } from 'node:fs'
 import { join, dirname, isAbsolute } from 'node:path'
+import { tmpdir } from 'node:os'
 import { spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { extractScopeGlobs, isSiblingTest } from './plan-scope.mjs'
+import { holdHeavyLock } from './heavy-lock.mjs'
 
 /** The gate line of the trusted scope check (run in this process from the main folder's scripts, never the branch's). */
 export const scopeMarker = (base, plan) => `scope-check (kit copy) --diff=${base} --plan=${plan}`
@@ -56,8 +58,39 @@ export function scopeCheck({ folder, base, planText, planPath, hotspots = [], up
     : { exit: 0, out: `SCOPE: ok — ${files.length} changed file(s) inside the scope` }
 }
 
+/** The gate line of a lite plan's related-tests check (the lite lane), run in this process with the changed files. */
+export const relatedMarker = (script) => `related tests (${script || 'no commands.testRelated'})`
+/** A changed file the related-tests command is given: source and templates, never docs, config data or deletions. */
+const RELATED_FILE_RE = /\.(?:[cm]?[jt]sx?|vue|svelte|html|s?css)$/i
+
+/**
+ * The tests related to what the folder changed against `base`: `<pm> run <script> -- <files>` (the project's
+ * commands.testRelated runs its test runner's related-files mode, e.g. `vitest related --run`). No script → a pass with
+ * a note (the run's final gate still runs the full suites); no changed source file → a pass. Returns { exit, out }.
+ */
+export async function relatedTests({ folder, base, pm = 'npm', script = '', timeoutMs = 15 * 60_000 }) {
+  if (!script) return { exit: 0, out: 'GATE: related tests — no commands.testRelated, skipped (the final gate runs the full suites)' }
+  const r = spawnSync('git', ['diff', '--name-only', '--no-renames', '--diff-filter=d', `${base}...HEAD`], { cwd: folder, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  // A path with a shell character is never passed (Windows runs npm through the shell); `--` keeps a name like -x a file.
+  const files = String(r.stdout ?? '').split('\n').map((f) => f.trim().replace(/\\/g, '/')).filter((f) => f && RELATED_FILE_RE.test(f) && /^[\w./@+ -]+$/.test(f))
+  if (!files.length) return { exit: 0, out: 'GATE: related tests — no changed source file, nothing to run' }
+  if (!/^[A-Za-z0-9:_-]+$/.test(script)) return { exit: 1, out: `GATE: related tests — commands.testRelated "${script}" is not a script name` }
+  const res = await runCommand(`${pm} run ${script}`, folder, timeoutMs, process.env, ['--', ...files])
+  return { exit: res.exit ?? 1, out: `GATE: related tests — ${files.length} changed file(s): ${files.join(' ')}\n${res.out}` }
+}
+
 /** Output that names an environment problem, not a code problem. */
-export const ENV_FAIL_RE = /\b(EBUSY|EPERM|EACCES|ENOSPC|EADDRINUSE|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EMFILE)\b|socket hang up|getaddrinfo|is not recognized as an internal or external command|command not found/
+export const ENV_FAIL_RE = /\b(EBUSY|EPERM|EACCES|ENOSPC|EADDRINUSE|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EMFILE)\b|socket hang up|getaddrinfo|is not recognized as an internal or external command|command not found|buffering timed out|MongoMemoryServer[^\n]*\bfailed\b|UnableToUnlockLockfileError|Disconnected, because no message in/
+/** The first environment pattern the output names (for the `machine stall` line), or ''. */
+export const envReasonOf = (out) => ENV_FAIL_RE.exec(String(out ?? '').replace(/\r\n/g, '\n').split('\n').slice(-20).join('\n'))?.[0]?.slice(0, 80) ?? ''
+/**
+ * The environment failure's own line (the last of the last 20 lines that names an environment pattern), numbers and
+ * hex ids masked, so two runs that failed the same way compare equal; '' when none.
+ */
+export const envLineOf = (out) => {
+  const line = String(out ?? '').replace(/\r\n/g, '\n').split('\n').slice(-20).filter((l) => ENV_FAIL_RE.test(l)).pop() ?? ''
+  return line.trim().replace(/\b[0-9a-f]{7,}\b/gi, '#').replace(/\d+/g, 'N').slice(0, 200)
+}
 export const RECEIPT_REL = '.claude/gate-receipt.json'
 export const TAIL_LINES = 50
 
@@ -102,17 +135,54 @@ export function gateCommands({ prepare = [], pm = 'npm', build = '', lint = '', 
 export function commandArgv(cmd, pm = 'npm') {
   const w = words(cmd)
   if (w[0] === 'node') return { file: process.execPath, args: w.slice(1), shell: false }
-  if ((w[0] === 'npm' || w[0] === 'pnpm') && w[1] === 'run' && /^[A-Za-z0-9:_-]+$/.test(w[2] ?? '') && w.length === 3) {
+  // `<pm> run <script>`, or with `-- <test files>` (a focused suite: only plain path words follow the `--`).
+  const files = w[3] === '--' && w.length > 4 && w.slice(4).every((f) => /^[\w./@+-]+$/.test(f) && !f.includes('..')) ? w.slice(4) : null
+  if ((w[0] === 'npm' || w[0] === 'pnpm') && w[1] === 'run' && /^[A-Za-z0-9:_-]+$/.test(w[2] ?? '') && (w.length === 3 || files)) {
     // Windows: npm is a .cmd shim, so it runs through the shell as one string (the script name is a safe word).
-    return process.platform === 'win32' ? { file: `${w[0]} run ${w[2]}`, args: [], shell: true } : { file: w[0], args: ['run', w[2]], shell: false }
+    const tail = files ? ['--', ...files] : []
+    return process.platform === 'win32' ? { file: [`${w[0]} run ${w[2]}`, ...tail].join(' '), args: [], shell: true } : { file: w[0], args: ['run', w[2], ...tail], shell: false }
   }
   return null
 }
 
-/** Run one command in `cwd` with a time limit; resolves { exit, seconds, out, timedOut, startError }. */
-export function runCommand(cmd, cwd, timeoutMs, env = process.env) {
-  return new Promise((done) => {
-    const argv = commandArgv(cmd)
+/**
+ * A temp folder of its own for one check (`kit-step-*` under the OS temp): the check's TEMP, TMP and TMPDIR point at it,
+ * so whatever its tests leave there goes with it when the check ends — a killed check's folder is swept as `kit-*`.
+ * KIT_STEP_TEMP=off runs the check with the caller's temp. Returns { env, done() → entries removed }.
+ */
+export function stepTemp(env = process.env) {
+  if (String(env.KIT_STEP_TEMP ?? '').toLowerCase() === 'off') return { env, dir: null, done: () => 0 }
+  let dir
+  try { dir = mkdtempSync(join(tmpdir(), 'kit-step-')) } catch { return { env, dir: null, done: () => 0 } }
+  let gone = false
+  return {
+    dir,
+    env: { ...env, TEMP: dir, TMP: dir, TMPDIR: dir },
+    done() {
+      if (gone) return 0
+      gone = true
+      let n = 0
+      try { n = readdirSync(dir).length } catch { /* gone */ }
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }) } catch { /* a locked file: the temp sweep takes it later */ }
+      return n
+    },
+  }
+}
+
+/**
+ * Run one command in `cwd` with a time limit; resolves { exit, seconds, out, timedOut, startError, tempLeft }. `extra` =
+ * words added after the command (the related-tests file list), each quoted on Windows; the caller allows only safe words.
+ * The command runs with a temp folder of its own (stepTemp), removed when it ends; tempLeft = what it had left there.
+ */
+export function runCommand(cmd, cwd, timeoutMs, env = process.env, extra = []) {
+  const temp = stepTemp(env)
+  env = temp.env
+  return new Promise((resolve) => {
+    const done = (r) => resolve({ ...r, tempLeft: temp.done() })
+    const base = commandArgv(cmd)
+    const argv = base && extra.length
+      ? (base.shell ? { ...base, file: `${base.file} ${extra.map((w) => `"${w}"`).join(' ')}` } : { ...base, args: [...base.args, ...extra] })
+      : base
     const started = Date.now()
     const secs = () => Math.round((Date.now() - started) / 100) / 10
     if (!argv) {
@@ -148,6 +218,42 @@ export function runCommand(cmd, cwd, timeoutMs, env = process.env) {
   })
 }
 
+// A test runner's failure line: Karma's "<suite> <name> FAILED", node:test's "not ok" / "✖", jest/vitest's "FAIL <file>".
+const FAILURE_START_RE = /(?:\sFAILED\s*$)|^\s*(?:not ok \d+|✖ (?!failing tests)|FAIL\s+\S|● )/
+/**
+ * The failures of a long test output wherever they sit (a whole suite prints thousands of lines, the tail keeps 50): each
+ * failure line with the lines under it (the error and its stack, which name the test file), each failure once, at most
+ * 60 lines. '' when nothing failed.
+ */
+export function failureLines(out, { after = 6, max = 60 } = {}) {
+  const lines = String(out ?? '').replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').replace(/\r\n/g, '\n').split('\n').map((l) => l.trimEnd())
+  const seen = new Set()
+  const kept = []
+  for (let i = 0; i < lines.length && kept.length < max; i++) {
+    if (!FAILURE_START_RE.test(lines[i]) || /^\s*TOTAL:|Executed \d+ of \d+/.test(lines[i])) continue
+    const key = lines[i].trim()
+    if (seen.has(key)) continue
+    seen.add(key)
+    kept.push(lines[i])
+    for (let j = i + 1; j < lines.length && j <= i + after && !FAILURE_START_RE.test(lines[j]) && !/^\s*TOTAL:|Executed \d+ of \d+/.test(lines[j]) && lines[j].trim(); j++) kept.push(lines[j])
+  }
+  return kept.slice(0, max).join('\n')
+}
+/** The failing tests of failureLines() output, one key each: the failure line without its number and its timing. */
+export function failureKeys(failures) {
+  return new Set(String(failures ?? '').split('\n').filter((l) => FAILURE_START_RE.test(l))
+    .map((l) => l.trim().replace(/^not ok \d+\s*-?\s*/, '').replace(/\s*\(\d+(?:\.\d+)?\s*m?s\)\s*$/, '').replace(/\s+/g, ' '))
+    .filter(Boolean))
+}
+/**
+ * A plan's failing tests that also fail on the run branch tip, without the plan: every failing test of the plan's run is a
+ * failing test of the tip's run. False when either names none (nothing to compare) or the plan fails a test the tip passes.
+ */
+export function sameBaseFailures(planFailures, tipFailures) {
+  const plan = failureKeys(planFailures)
+  const tip = failureKeys(tipFailures)
+  return plan.size > 0 && [...plan].every((k) => tip.has(k))
+}
 const tailOf = (s, n = TAIL_LINES) => String(s ?? '').replace(/\r\n/g, '\n').split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-n).join('\n')
 /** pass, fail or env-fail for one finished command. */
 function statusOf(r) {
@@ -178,6 +284,25 @@ export const TREE_PASSES_FILE = 'gate-trees.json'
 export function treeOf(folder, rev = 'HEAD') {
   const r = spawnSync('git', ['rev-parse', `${rev || 'HEAD'}^{tree}`], { cwd: folder, encoding: 'utf8' })
   return r.status === 0 ? String(r.stdout).trim() : null
+}
+/**
+ * The tree a commit of this folder's work will have, without touching its index: a temporary index read from HEAD,
+ * then the tracked changes (`git add -u`) and the untracked `extra` files that exist. null when git refuses.
+ */
+export function worktreeCommitTree(folder, extra = []) {
+  const idx = join(tmpdir(), `kit-tree-${process.pid}-${Date.now()}.idx`)
+  const env = { ...process.env, GIT_INDEX_FILE: idx }
+  const run = (...a) => spawnSync('git', a, { cwd: folder, env, encoding: 'utf8', windowsHide: true })
+  try {
+    if (run('read-tree', 'HEAD').status !== 0) return null
+    if (run('add', '-u').status !== 0) return null
+    const files = extra.filter((f) => f && existsSync(join(folder, f)))
+    if (files.length && run('add', '--', ...files).status !== 0) return null
+    const w = run('write-tree')
+    return w.status === 0 ? String(w.stdout).trim() || null : null
+  } finally {
+    try { rmSync(idx, { force: true }) } catch { /* a temp file left behind costs nothing */ }
+  }
 }
 export function readTreePasses(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')) ?? {} } catch { return {} }
@@ -212,7 +337,8 @@ export function sameTreeSplit(commands, tree, passes) {
  */
 export function isCheapCheck(command, builtins = {}) {
   const c = String(command ?? '').trim()
-  if (typeof builtins[c] === 'function') return true
+  // A builtin is cheap unless it says it runs tests (`.slow`, the lite lane's related tests).
+  if (typeof builtins[c] === 'function') return builtins[c].slow !== true
   return /^node\s/.test(c) && !/\borch-state\.mjs"?\s+prepare\b/.test(c)
 }
 
@@ -221,9 +347,25 @@ export function isCheapCheck(command, builtins = {}) {
  * a fix round see every failing check at once. `onResult(result)` is called after each command (the caller's calls.csv);
  * `onStart({ command, index, total })` before each one (index from 1; a retry keeps its index), for a live view.
  */
-export async function runGate({ folder, commands: given, timeoutMin = 15, receipt = true, onResult = null, onStart = null, env = process.env, builtins = {}, beforeRetry = null, cheapFirst = false, stopOnCheap = false }) {
+export async function runGate(opts) {
+  // One heavy job on this PC at a time (lib/heavy-lock.mjs): a gate with any slow check waits its turn; a gate of only
+  // seconds-long checks does not. The commands it starts carry KIT_HEAVY_LOCK_HELD, so they never wait for it.
+  // A command that passed before on this tree (opts.cached) does not run, so it does not count.
+  const skip = new Set(opts.cached?.tree ? (opts.cached.commands ?? []) : [])
+  const heavy = (opts.commands ?? []).some((c) => !skip.has(c) && !isCheapCheck(c, opts.builtins ?? {}))
+  const say = (l) => process.stdout.write(`${l}\n`)
+  // `exclusive`: a rerun that must run alone (no other heavy job on the PC while it runs).
+  const release = heavy ? await holdHeavyLock(opts.lockLabel ?? `gate in ${String(opts.folder).split(/[\\/]/).pop()}`, { say, exclusive: Boolean(opts.exclusive) }) : () => {}
+  try {
+    const held = process.env.KIT_HEAVY_LOCK_HELD
+    return await runGateCommands({ ...opts, env: held ? { ...(opts.env ?? process.env), KIT_HEAVY_LOCK_HELD: held } : (opts.env ?? process.env) })
+  } finally { release() }
+}
+
+async function runGateCommands({ folder, commands: given, timeoutMin = 15, receipt = true, onResult = null, onStart = null, env = process.env, builtins = {}, beforeRetry = null, cheapFirst = false, stopOnCheap = false, stopOnEnv = false, cached = null }) {
   const results = []
   const flaky = []
+  const stalls = []
   // cheapFirst: the seconds-long checks (isCheapCheck) run before the rest, in their order; stopOnCheap: a cheap check
   // that fails stops the gate before the slow ones, which are reported `not-run` (never a pass, never a failure).
   const cheap = cheapFirst ? given.filter((c) => isCheapCheck(c, builtins)) : []
@@ -237,11 +379,26 @@ export async function runGate({ folder, commands: given, timeoutMin = 15, receip
     const b = await builtins[command]()
     return { exit: b.exit, seconds: Math.round((Date.now() - started) / 100) / 10, out: b.out, timedOut: false, startError: false }
   }
+  // `cached`: { tree, commands } — the commands that already passed on exactly this tree (same folder content): each is
+  // a pass row with no run (RC9). Never a builtin (the scope check is in-process and seconds long).
+  const done = new Set(cached?.tree ? (cached.commands ?? []) : [])
   for (const [i, command] of commands.entries()) {
     if (stopOnCheap && i === cheap.length && results.some((x) => x.status === 'fail')) {
       notRun.push(...commands.slice(i))
       for (const c of notRun) results.push({ command: c, exit: null, seconds: 0, status: 'not-run', tail: '' })
       break
+    }
+    // stopOnEnv: an environment failure that survived its retry stops the gate; the rest would only wait on the same PC.
+    if (stopOnEnv && results.some((x) => x.status === 'env-fail')) {
+      notRun.push(...commands.slice(i))
+      for (const c of commands.slice(i)) results.push({ command: c, exit: null, seconds: 0, status: 'not-run', tail: '' })
+      break
+    }
+    if (done.has(command) && typeof builtins[command] !== 'function') {
+      const row = { command, exit: 0, seconds: 0, status: 'pass', cached: true, tail: `passed before on this tree (${String(cached.tree).slice(0, 7)}): not run again` }
+      results.push(row)
+      if (onResult) onResult(row)
+      continue
     }
     if (onStart) {
       try { onStart({ command, index: i + 1, total: commands.length }) } catch { /* a live view never breaks the gate */ }
@@ -249,17 +406,20 @@ export async function runGate({ folder, commands: given, timeoutMin = 15, receip
     let r = await run(command)
     let status = statusOf(r)
     let seconds = r.seconds
+    let envSame = false
     if (status === 'env-fail') {
       // beforeRetry(command, result): the caller repairs the environment (ensure-env), so the retry is not the same failing command.
       if (beforeRetry) await beforeRetry(command, r)
       const again = await run(command)
       seconds += again.seconds
       const st = statusOf(again)
-      if (st === 'pass') flaky.push(command)
+      if (st === 'pass') { flaky.push(command); stalls.push({ command, reason: envReasonOf(r.out) }) }
+      // The same environment failure after the repair: a third run would fail the same way (the caller stops).
+      envSame = st === 'env-fail' && envLineOf(r.out) === envLineOf(again.out)
       r = again
       status = st
     }
-    const row = { command, exit: r.exit, seconds: Math.round(seconds * 10) / 10, status, ...(r.timedOut ? { timedOut: true } : {}), tail: tailOf(r.out) }
+    const row = { command, exit: r.exit, seconds: Math.round(seconds * 10) / 10, status, ...(envSame ? { envSame: true, envLine: envLineOf(r.out) } : {}), ...(r.timedOut ? { timedOut: true } : {}), tail: tailOf(r.out), ...(status === 'fail' ? { failures: failureLines(r.out) } : {}) }
     if (r.timedOut) row.tail = `${row.tail}\ntimed out after ${timeoutMin} min`.trim()
     results.push(row)
     if (onResult) onResult(row)
@@ -269,7 +429,7 @@ export async function runGate({ folder, commands: given, timeoutMin = 15, receip
   const status = !commands.length ? 'fail' : failed.length ? 'fail' : env_.length ? 'env' : 'pass'
   const exit = status === 'pass' ? 0 : status === 'env' ? 2 : 1
   const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: folder, encoding: 'utf8' })
-  const out = { status, exit, head: head.status === 0 ? String(head.stdout).trim() : null, results, flaky, failed: [...failed, ...env_].map((x) => x.command), notRun }
+  const out = { status, exit, head: head.status === 0 ? String(head.stdout).trim() : null, results, flaky, stalls, failed: [...failed, ...env_].map((x) => x.command), notRun }
   if (receipt) {
     try {
       excludeReceipt(folder)
@@ -278,4 +438,56 @@ export async function runGate({ folder, commands: given, timeoutMin = 15, receip
     } catch { /* a folder that cannot take the file still has the answer */ }
   }
   return out
+}
+
+/**
+ * The environment-failed commands of gate `g` that are worth one more run: those whose retry failed differently from the
+ * first try. A command that failed the same way twice (`envSame`) is not run a third time.
+ * Returns { rerun: [command], same: [row] }.
+ */
+export function envRerunPlan(g) {
+  const env_ = (g.results ?? []).filter((x) => x.status === 'env-fail')
+  // The commands a fail-fast gate did not reach (stopOnEnv) run with them.
+  const notRun = (g.results ?? []).filter((x) => x.status === 'not-run').map((x) => x.command)
+  return { rerun: [...env_.filter((x) => !x.envSame).map((x) => x.command), ...notRun], same: env_.filter((x) => x.envSame) }
+}
+
+/**
+ * Gate `g` with the rows of `again` (a gate that ran only some of its commands) put in place of the same commands' rows;
+ * status, exit, failed, flaky and stalls recomputed. The receipt is rewritten in `folder` when given.
+ */
+export function mergeGateRows(g, again, { folder = null } = {}) {
+  const by = new Map((again.results ?? []).map((x) => [x.command, x]))
+  const results = g.results.map((x) => by.get(x.command) ?? x)
+  const failed = results.filter((x) => x.status === 'fail')
+  const env_ = results.filter((x) => x.status === 'env-fail')
+  const status = failed.length ? 'fail' : env_.length ? 'env' : 'pass'
+  const next = { ...g, results, status, exit: status === 'pass' ? 0 : status === 'env' ? 2 : 1, head: again.head ?? g.head,
+    failed: [...failed, ...env_].map((x) => x.command), flaky: [...(g.flaky ?? []), ...(again.flaky ?? [])], stalls: [...(g.stalls ?? []), ...(again.stalls ?? [])],
+    notRun: results.filter((x) => x.status === 'not-run').map((x) => x.command) }
+  if (folder) {
+    try { writeFileSync(join(folder, RECEIPT_REL), `${JSON.stringify({ at: new Date().toISOString(), ...next }, null, 2)}\n`) } catch { /* the in-memory result still holds it */ }
+  }
+  return next
+}
+
+/**
+ * A gate step that timed out is not run again and costs no fix round when it is one of `deferrable` (the slow tests a
+ * plan's gate picked): its row becomes `deferred` — neither a pass (so no cache or same-tree record skips it later) nor a
+ * failure — and the final gate runs those tests. Returns { g, deferred: [command] }; `g` is a new gate result with its
+ * status recomputed (and its receipt rewritten in `folder`, when given).
+ */
+export function deferTimedOut(g, deferrable = [], { folder = null } = {}) {
+  const set = new Set(deferrable)
+  const hit = g.results.filter((x) => x.timedOut && x.status === 'fail' && set.has(x.command))
+  if (!hit.length) return { g, deferred: [] }
+  const results = g.results.map((x) => (hit.includes(x) ? { ...x, status: 'deferred', tail: `${x.tail}\ndeferred: it runs in the final gate`.trim() } : x))
+  const failed = results.filter((x) => x.status === 'fail')
+  const env_ = results.filter((x) => x.status === 'env-fail')
+  const status = failed.length ? 'fail' : env_.length ? 'env' : 'pass'
+  const next = { ...g, results, status, exit: status === 'pass' ? 0 : status === 'env' ? 2 : 1, failed: [...failed, ...env_].map((x) => x.command), deferred: hit.map((x) => x.command) }
+  if (folder) {
+    try { writeFileSync(join(folder, RECEIPT_REL), `${JSON.stringify({ at: new Date().toISOString(), ...next }, null, 2)}\n`) } catch { /* the in-memory result still holds it */ }
+  }
+  return { g: next, deferred: next.deferred }
 }

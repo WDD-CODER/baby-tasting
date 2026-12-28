@@ -8,6 +8,7 @@
  *   node scripts/slot-serve.mjs            # start what is not running, keep what is
  *   node scripts/slot-serve.mjs --restart  # stop this slot's servers first, then start both
  *   node scripts/slot-serve.mjs --ref <branch>  # idle slot only: check out origin/<branch> detached, mark it validating, then serve
+ *       (--cards: the Human still has cards to answer for it; another slot's validation then asks instead of stopping)
  *   node scripts/slot-serve.mjs --main [--servers fe,be] [--db local|remote]
  *       main folder only (the orchestrator preflight): the frontend `<pm> run <commands.dev>` on slots.fePorts with no
  *       port arguments, the backend `<pm> run <commands.devLocal | commands.devRemote>` in server/ on slots.bePorts with
@@ -25,10 +26,10 @@
 import { readFileSync, existsSync } from 'fs'
 import { execFileSync } from 'child_process'
 import { join } from 'path'
-import { isSlot, slotNumber, ports, activePlanPath, startValidating } from './lib/slot.mjs'
+import { isSlot, slotNumber, ports, activePlanPath, startValidating, listSlots } from './lib/slot.mjs'
 import {
   repoRoot, portState, processTable, listeners, devChains, killTree, readSlotPids, writeSlotPids,
-  stopSlotServers, waitForPort, waitForPortFree, startServer, npmInstallIfChanged, generateEnvironmentSlot,
+  stopSlotServers, stopIdleValidating, waitForPort, waitForPortFree, startServer, npmInstallIfChanged, generateEnvironmentSlot,
   hasFrontend as projectHasFrontend, frontendArgs, isFrontendCmd, installDirs, installReason,
   mainPorts, spawnPm, projectPm, BE_LOCAL_SCRIPT, BE_REMOTE_SCRIPT, MAIN_PIDS, FE_SCRIPT_NAME, subtree, isRecordedChain
 } from './lib/slot-procs.mjs'
@@ -131,7 +132,13 @@ if (refAt !== -1) {
   const given = process.argv[refAt]
   const ref = given.includes('=') ? given.slice(given.indexOf('=') + 1) : process.argv[refAt + 1]
   if (!ref) fail('--ref needs a branch (--ref <branch>)')
-  const v = startValidating({ path: repoRoot, branch: ref })
+  // At most one test server up: other idle validating slots stop first; one with unanswered cards is asked about.
+  const idle = stopIdleValidating({ slots: listSlots(), exceptPath: repoRoot })
+  for (const s of idle.stopped) console.log(`SLOT_SERVE: wt-${s.slot} validating ${s.branch} was idle - stopped (${s.lines.length} action(s))`)
+  if (idle.asks.length) {
+    fail(`wt-${idle.asks[0].slot} still validates ${idle.asks[0].branch} and its cards are unanswered - answer them (done / failed: ...), or say "stop wt-${idle.asks[0].slot}" (node scripts/slot-stop.mjs there), then re-run`)
+  }
+  const v = startValidating({ path: repoRoot, branch: ref, cards: process.argv.includes('--cards') })
   if (!v.ok) fail(v.error)
   console.log(`SLOT_SERVE: wt-${n} validating ${ref} @ ${v.sha.slice(0, 7)}`)
 }

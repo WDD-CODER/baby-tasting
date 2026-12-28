@@ -5,9 +5,7 @@ allowed-tools: Read, Grep, Glob, Bash, Edit, Write, Agent
 
 # /ship — Session end
 
-`/ship`, `/end-session`, "wrap up", "ship it" (chat "ship fast" ≡ `/ship fast`). Repo root = workspace cwd. Invoking `/ship` authorizes a commit of this chat's files after an explicit **Y**; message-only prep → `git-agent`. Never commit to `main`, never force-push, never amend after a push. Push rejected, merge fails → `docs/agent/ship-recovery.md`.
-
-Flags: `regular` forces REGULAR · `fast` makes one reply answer commit + push + PR · `--yes` commits without waiting (the review still runs) · `--skip-review "reason"` skips Phase 2 (reason required; `Review: SKIPPED ({reason})` + `[review-skipped: {reason}]` in the body) · the word `merge` anywhere in the request (`/ship fast merge`) pre-approves commit + push + PR + merge, while Phase 1 failures and Phase 3 STOPs still stop.
+`/ship`, "wrap up", "ship it" (chat "ship fast" ≡ `/ship fast`). Repo root = workspace cwd. Invoking `/ship` authorizes a commit of this chat's files after an explicit **Y**; message-only prep → `git-agent`. Never commit to `main`, never force-push, never amend after a push. Push rejected, merge fails → `docs/agent/ship-recovery.md`. Flags: `regular` forces REGULAR · `fast` makes one reply answer commit + push + PR · `--yes` commits without waiting (the review still runs) · `--skip-review "reason"` skips Phase 2 (reason required; `Review: SKIPPED ({reason})` + `[review-skipped: {reason}]` in the body) · the word `merge` anywhere in the request (`/ship fast merge`) pre-approves commit + push + PR + merge, while Phase 1 failures and Phase 3 STOPs still stop.
 
 ## Phase 0 — Lane
 `node scripts/ship-prep.mjs` (`--mode regular` for `regular`); announce its `Lane:` line. The script decides: a sensitive, build or CI path is always REGULAR.
@@ -16,13 +14,12 @@ Flags: `regular` forces REGULAR · `fast` makes one reply answer commit + push +
 `node scripts/ship-prep.mjs --gate --lane <lane>` runs `npm run build`, lint, the tests (REGULAR only), the diff checks `node scripts/kit-checks.mjs` (every lane — they are scripts; a `KIT_CHECK:` or `KIT_DEBT:` line names the file and what to use instead), `node scripts/plan-ledger-check.mjs` and `node scripts/override-check.mjs` by code, one `GATE:` line each. Exit 1 → stop, do not commit; fix from the printed tail, re-run `/ship`. `OVERRIDE_CHECK: FAIL` names the step an override lost: add it back from the kit's template. Ledger warnings are advisory.
 
 ## Phase 2 — Review
-- **FAST / ULTRA-TRIVIAL:** `npx eslint --fix`, one read of the diff for obvious bugs, `Review: SKIPPED (fast-lane: {n} files/{m} lines, no sensitive paths)` + `[review-skipped: fast-lane]` in the body.
+- **FAST / ULTRA-TRIVIAL:** `npx eslint --fix`, one read of the diff for obvious bugs, `Review: SKIPPED (fast-lane: {n} files/{m} lines, no sensitive paths)` + `[review-skipped: fast-lane]` in the body. Then `node scripts/ship-prep.mjs --record solo --lane fast`.
 - **REGULAR on a plan branch** (`feat|fix/NNN-<slug>` and its `plans/**/NNN-*.plan.md`): `review.ship` picks (this project: `checkers`); `fast` takes `light` unless `sensitiveMatches` in `node scripts/ship-prep.mjs --json` is not empty (ADR 0015). Off a plan branch: `light`.
-  - `checkers` — read `.claude/commands/review-it.md` and run its steps 1–6 inline on the working tree against `git merge-base HEAD origin/main` (`git add -N` the untracked files first) → `Review: checkers <Decision> — kept <n>, dropped <m>`.
-  - `reviewer` — `node scripts/lib/plan-review.mjs --branch <current> --base origin/main` → `Review: reviewer <PASS|STOP> — <n> problems`.
-  - `light` — read `.claude/commands/review.md` and run it inline, never through the Skill tool (a vendored skill shadows the name) → `Review: light PASS` (`light (fast) PASS` when `fast` chose it).
-- A kept blocker/major, a STOP or `ISSUES FOUND` → fix, re-check **exactly once** (checkers: `orch-verify` on the fixed findings plus the checks, no second set of finders); still failing → stop, do not commit, show what is left.
-- Plan branch: append `- review: <mode> kept <n> dropped <m> rechecked <k> minutes <t> models <role=model,…>` to its `## Execution Notes` (no token counts).
+  - `checkers` — read `.claude/commands/review-it.md` and run its steps 1–6 inline on the working tree against `git merge-base HEAD origin/main` (`git add -N` the untracked files first) → `Review: checkers <Decision> — kept <n>, dropped <m>`. `orch-verify` runs only when a finder reported a blocker or major.
+  - `light` — "The light review" in `.claude/commands/review-it.md`, inline: one read of the diff, no agents → `Review: light PASS` (`light (fast) PASS` when `fast` chose it).
+- A kept blocker/major or `ISSUES FOUND` → fix, re-check **exactly once** (checkers: `orch-verify` on the fixed findings plus the checks, no second set of finders); still failing → stop, do not commit, show what is left.
+- Plan branch: append `- review: <mode> kept <n> dropped <m> rechecked <k> minutes <t> models <role=model,…>` to its `## Execution Notes` (no token counts). Then `node scripts/ship-prep.mjs --score --review-min <t> [--transcript <session .jsonl>]` appends `- ship: minutes <wall> gate <s>s review <m>min tokens <n|?>` (code writes it; stage the plan). Every REGULAR ship, plan branch or not, then runs `node scripts/ship-prep.mjs --record solo [--review-min <t>] [--transcript <…>]`: the job's record to the kit brain (queued offline, never a stop).
 
 ## Phase 3 — Manifest + rebase
 `node scripts/ship-prep.mjs --check-baseline`:
@@ -54,7 +51,7 @@ Exactly one validation block, never none (`docs/agent/job-validation.md` → "Wh
 - **HOW TO VALIDATE** — `[human]` items and no answered cards: servers first (every page URL answers), then the cards per `job-validation.md` → Format and Card rules (one line when nothing is user-visible). **Y** alone does not validate them: wait for `done` / `verified` / `approved` (`done Y` answers both); `not yet` / `failed: <numbers>` → no commit; fix and re-show.
 - **VERIFIED BY AGENT** — every Done-when item `[auto]` or `[ui]`: `✓ [auto] {item} — {command} → {output}`, `✓ [ui] {item} — {its e2e test} → pass; screenshot {path}`. A `[ui]` item whose test fails or that no test checks becomes `⚠ [ui→human] {item} — {why}` with a card; plan drift is listed apart.
 
-A mix shows VALIDATED BY HUMAN with the unanswered cards beneath it. Before the tree, record every correction the Human made in this job that is not recorded yet (`.claude/skills/product-defaults/SKILL.md` §1, `remark`); its `DEFAULTS: suggest` lines go under the tree with their `default yes <id>` / `default no <id>` replies.
+A mix shows VALIDATED BY HUMAN with the unanswered cards beneath it. Before the tree, record every correction the Human made in this job that is not recorded yet (`.claude/skills/product-defaults/SKILL.md` §1, `remark`); its `DEFAULTS: suggest` lines go under the tree with their `default yes <id>` / `default no <id>` replies. A Worker plan's own choices come once under the tree: `node scripts/decision-log.mjs list --plan <the plan file>` (`docs/agent/decision-review.md`); it never waits, `Y, 2 keep the dialog` is changed before the commit. Card answers: `decision-log.mjs cards` (same file).
 
 ### On approval (order is hard)
 **Y** (or `--yes`) is commit/push consent; it validates `[human]` items only together with a validation word for cards the Human was shown.
@@ -64,7 +61,7 @@ A mix shows VALIDATED BY HUMAN with the unanswered cards beneath it. Before the 
 4. PR: never without the brief's Done-when met or an explicit instruction — `docs/agent/standards-git.md` → "Commit-vs-PR judgment"; every `gh` call names `-R <owner>/<repo>` (same file, "`gh` in a fork").
 
 ## Phase 4.5 — Merge Gate (mandatory after a push)
-`docs/agent/standards-git.md` → "Post-push Merge Gate": its MERGE GATE (or CHECKPOINT) block and `merge` / `later` / `open-pr-only`; a slot merge runs `node scripts/branch-autodelete-check.mjs` first ("Merging from a slot"); after a merge, "Plan close after the merge". REGULAR without `fast` waits here; FAST / `fast` was answered at Phase 4. **Merge only on the literal word `merge`** in this `/ship` request or the reply to its gate: `Y`, `--yes`, "ship fast y" and a `merge` from an earlier turn never count (`Merge: deferred`).
+`docs/agent/standards-git.md` → "Post-push Merge Gate": its MERGE GATE (or CHECKPOINT) block and `merge` / `later` / `open-pr-only`; a slot merge runs `node scripts/branch-autodelete-check.mjs` first ("Merging from a slot"); after a merge, "Plan close after the merge"; checks that never started for lack of Actions budget, or CI switched here (`local-ci.mjs --which`) → `node scripts/local-ci.mjs --pr <n>` first (`docs/agent/local-ci.md`). REGULAR without `fast` waits here; FAST / `fast` was answered at Phase 4. **Merge only on the literal word `merge`** in this `/ship` request or the reply to its gate: `Y`, `--yes`, "ship fast y" and a `merge` from an earlier turn never count (`Merge: deferred`).
 
 ## Wrap-up (always)
 ~~~text

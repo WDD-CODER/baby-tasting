@@ -68,9 +68,10 @@ const isSafe = (s) => {
   const own = flat(s).replace(new RegExp(`^${ASSIGN}`), '')
   if (!SAFE.test(own) || RUNS_CODE.test(own)) return false
   // Fail closed on any shell form this reader does not model: an expansion, a brace, an escape, or a quote that is
-  // not one whole word ("a b" alone between spaces). What is left after the whole-word quotes is read as plain words.
-  if (/[$\\{]/.test(own)) return false
-  const words = own.replace(/(^|\s)(?:"[^"]*"|'[^']*')(?=\s|$)/g, '$1Q')
+  // not one whole word ("a b" alone between spaces). A whole-word quote is plain text (a search pattern such as
+  // "bson\|mongo"), unless a double quote holds an expansion. What is left is read as plain words.
+  const words = own.replace(/(^|\s)(?:"[^"$`]*"|'[^']*')(?=\s|$)/g, '$1Q')
+  if (/[$\\{]/.test(words)) return false
   // a glued quote, a glob / tilde that can expand into an option, or any control, redirect or comment character
   if (/["'*?[~&|;<>()#%^\n\r]/.test(words)) return false
   const opts = words.match(/(?:^|\s)-\S*/g) ?? []
@@ -102,6 +103,24 @@ export function commandSegments(command) {
     .filter(Boolean)
 }
 
+/** The simple commands of a shell line, split only on separators outside quotes (`grep "a|b"` stays one command). */
+function quotedSegments(command) {
+  const s = String(command ?? '')
+  const out = []
+  let cur = ''
+  let q = null
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (q) { if (c === q) q = null; else if (c === '\\' && q === '"') { cur += c + (s[++i] ?? ''); continue } cur += c; continue }
+    if (c === '"' || c === "'") { q = c; cur += c; continue }
+    if (c === '\\') { cur += c + (s[++i] ?? ''); continue }
+    if (/[;|&\n\r]/.test(c)) { if (cur.trim()) out.push(cur.trim()); cur = ''; continue }
+    cur += c
+  }
+  if (cur.trim()) out.push(cur.trim())
+  return out
+}
+
 /** The database writes of a shell line: each segment that is one, and — because splitting ignores quotes — the whole
  *  line when a database client and a write keyword sit in different segments (`psql -c "SELECT 1; DROP TABLE x"`). */
 export function dbWrites(command) {
@@ -109,7 +128,8 @@ export function dbWrites(command) {
   const out = segments.filter((s) => dbWriteKind(s))
   const whole = String(command ?? '').replace(/\s+/g, ' ').trim()
   // A segment that runs a database client, whose write keyword a quoted `;` or `|` split into the next segment.
-  const client = segments.some((s) => runsClient(s))
+  // (read on the quote-aware split: a client name inside a quoted search pattern is not a command)
+  const client = quotedSegments(command).some((s) => runsClient(s))
   // A client fed through a pipe or a here-document runs a script the line does not show: a write.
   // (fail closed: any client on a line with a pipe or a here-document counts as fed)
   const fed = client && /\||<</.test(whole)
@@ -118,7 +138,10 @@ export function dbWrites(command) {
   // The whole line again for a client write split across segments (always), or for any write when a quote or an
   // escape may have made the split wrong.
   const split = /["'\\`]/.test(whole)
-  if ((raw && !out.some((s) => dbWriteKind(s) === 'raw-write')) || (split && !out.length && dbWriteKind(whole))) out.push(whole)
+  // (the whole line as a raw write only with a real client command: `grep "mongo"` beside a test file named
+  // `…-soft-delete-….test.js` is a search and a test run, not a client writing)
+  const wholeKind = split && !out.length ? dbWriteKind(whole) : null
+  if ((raw && !out.some((s) => dbWriteKind(s) === 'raw-write')) || (wholeKind && (wholeKind !== 'raw-write' || client))) out.push(whole)
   return out
 }
 

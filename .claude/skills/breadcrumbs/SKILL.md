@@ -1,6 +1,6 @@
 ---
 name: breadcrumbs
-description: Creates and refreshes the `breadcrumbs.md` navigation maps that live at baby-tasting's major seams (`src/app/core/`, `core/services`, `core/models`, `core/components`, `shared/`, `pages/`), pruning stale entries and stray files. Use after adding a `pages/<x>/` or any top-level subtree, after moving or deleting files, before a PR that reshaped folders, from `/docs-refresh`, or when the user says "update docs", "breadcrumbs", "refresh the maps" or asks what a directory contains.
+description: Creates and refreshes the `breadcrumbs.md` navigation maps that live at baby-tasting's major seams (`src/app/core/`, `core/services`, `core/models`, `core/components`, `shared/`, `pages/`), pruning stale entries and stray files. Use after adding a `pages/<x>/` or any top-level subtree, after moving or deleting files, before a PR that reshaped folders, or when the user says "update docs", "breadcrumbs", "refresh the maps" or asks what a directory contains.
 allowed-tools: Bash(node scripts/breadcrumbs-check.mjs *)
 ---
 

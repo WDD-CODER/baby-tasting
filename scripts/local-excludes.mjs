@@ -48,6 +48,8 @@ export const RUNTIME_IGNORES = [
   '.claude/orchestrator-runs/',
   // Style QA output: the report and the finding store (styleqa.outDir default)
   '.claude/styleqa/',
+  // The workflow map page (scripts/workflow-map/build.mjs): rebuilt on demand, holds the workflow files' text
+  '.claude/workflow-map/',
   // Workflow script dependencies (npm install inside scripts/)
   'scripts/node_modules/'
 ]

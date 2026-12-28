@@ -46,10 +46,6 @@ Triggers: "execute plan NNN", "take plan NNN" (only meaningful inside a wt-N slo
      → start executing, no go needed. **STOP for a go** only on a `conflict` (a symbol, line or
      file the plan names was removed, renamed or rewritten).
 
-   Before the first sub-task read the `## builder` section of `docs/brain/agent-rules.md` (short rules from decisions
-   the Human graded wrong; the other sections are for the checkers, readiness and the browser agent; never
-   `docs/brain/decision-log.md`).
-
    **No invented behaviour.** A behaviour the plan does not describe — what happens on edit, on leave, on cancel, on
    error; a new dialog, a new confirmation, an automatic action — gets the simplest option (nothing extra). Log each
    one in the plan's `## Execution Notes` as `- decision: behaviour: <what you chose> — reverse: <one line>`, and a
@@ -57,7 +53,7 @@ Triggers: "execute plan NNN", "take plan NNN" (only meaningful inside a wt-N slo
    **Removing is a decision.** Removing or narrowing existing user-facing behaviour the plan does not name (a key
    handler, an input mode, a field, a screen, a shortcut) is logged as `- decision: removes: <what users lose> —
    reverse: <how>`; when the plan cannot be done without it, stop and ask the Human instead.
-   `/ship` shows these as `D1…Dn` for the Human to grade (`docs/agent/decision-review.md`).
+   `/ship` shows these to the Human once (`docs/agent/decision-review.md`).
 
 4. **Open with the plan brief, before any work.** Right after reading the plan, print a
    **PLAN BRIEF** to the Human — 2–3 plain lines, no more: what the plan changes and why it matters.

@@ -3,8 +3,10 @@
  *
  * Plan section — one row per new piece the plan creates (bullets, or a table with the columns Piece, Family, Rung, Why):
  *   ## Reuse Check
- *   - <new piece> — family: <family-id | none> — rung: <1-4> — why: <one line; required for rung 4>
- *   - none — <why this plan creates no new shared piece>
+ *   - <new piece> — family: <family-id | none> — rung: <1-4> — why: <one line; required for rung 4> — uses: <.class, --token>
+ *   - none — <why this plan creates no new shared piece> — uses: <.class, --token>
+ * `uses:` is required on every row when the plan's scope touches a component stylesheet or a template (and the project
+ * sets reuse.componentStylesheets): the engine classes or tokens the UI uses, or `uses: none (<why>)`.
  * Rungs: 1 use as is · 2 use with existing inputs · 3 extend the family · 4 new family (needs a why).
  *
  * Output: REUSE: ok | missing | bad | skipped (…), one line per problem, exit 1 on missing or bad.
@@ -17,10 +19,35 @@ import { join, isAbsolute } from 'node:path'
 import { sectionRows } from './plan-sections.mjs'
 import { planNumber } from './invariants.mjs'
 import { readRegistryFile, REGISTRY_PATH } from './registry.mjs'
-import { addedItems } from './diff-items.mjs'
+import { addedItems, matcher } from './diff-items.mjs'
+import { spawnSync } from 'node:child_process'
+import { extractScopeGlobs } from './plan-scope.mjs'
 
-export const REUSE_COLUMNS = ['piece', 'family', 'rung', 'why']
+export const REUSE_COLUMNS = ['piece', 'family', 'rung', 'why', 'uses']
 const PLACEHOLDER_RE = /^\[.*\]$|^<.*>$|^$/
+const COMPONENT_STYLESHEETS = [].concat(["src/app/**/*.scss"]).filter(Boolean)
+const TEMPLATE = /\.(html|vue|svelte|tsx|jsx)$/i
+const NAMED = /(^|[\s,`(])(\.-?[_a-zA-Z][\w-]*|--[a-zA-Z][\w-]*|\$[a-zA-Z][\w-]*)/
+const NO_USES = 'the scope touches a component stylesheet or template, so name the engine classes or tokens the UI uses ("uses: .c-input, --space-md")'
+
+/** True when the plan's Read-Write Scope reaches a component stylesheet or a template. No stylesheets set = false. */
+export function scopeTouchesUi({ planText, repoRoot, stylesheets = COMPONENT_STYLESHEETS }) {
+  const globs = extractScopeGlobs(planText)
+  if (!stylesheets.length || !globs) return false
+  const isSheet = matcher(stylesheets)
+  const isUi = (p) => (isSheet(p) || TEMPLATE.test(p)) && !/\.(spec|test)\.[a-z]+$/i.test(p)
+  // A scope line that names a file of its own (a new one too), then the files a folder glob holds today.
+  if (globs.some((g) => /\.[a-z]+$/i.test(g) && isUi(g))) return true
+  const inScope = matcher(globs.flatMap((g) => [g, `${g.replace(/\/$/, '')}/**`]))
+  const r = spawnSync('git', ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard'], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true })
+  return String(r.stdout ?? '').split('\n').map((x) => x.trim()).filter(Boolean).some((f) => isUi(f) && inScope(f))
+}
+
+/** True when a row says what the UI uses: a class or token name, or `uses: none` with its reason. */
+function saysUses(row) {
+  if (row.none) return /\buses:\s*none\b.{3,}/i.test(row.why) || NAMED.test(row.why)
+  return /^none\b.{3,}/i.test(row.uses.trim()) || NAMED.test(row.uses)
+}
 
 /** True when the added lines are one import of a registry-listed piece (the only .ts / .html change). */
 export function oneImportOverride(items, registry) {
@@ -35,7 +62,7 @@ export function oneImportOverride(items, registry) {
 }
 
 /** The gate. Returns { ok, lines }. `oneImport` is the override verdict (computed by the caller from the diff). */
-export function checkPlanReuse({ planPath, planText, registry, oneImport = false }) {
+export function checkPlanReuse({ planPath, planText, registry, oneImport = false, ui = false }) {
   const section = sectionRows(planText, 'Reuse Check', REUSE_COLUMNS)
   const num = planNumber(planPath)
   const enforcedFrom = registry ? registry.enforcedFrom : null
@@ -48,6 +75,7 @@ export function checkPlanReuse({ planPath, planText, registry, oneImport = false
   if (!section.rows.length && !problems.length) return { ok: false, lines: ['REUSE: empty section "## Reuse Check" — list each new piece, or "- none — <why>"'] }
   const known = new Set((registry ? registry.families : []).map((f) => f.id))
   for (const r of section.rows) {
+    if (ui && !saysUses(r)) problems.push(`REUSE: no "uses:" — ${NO_USES}: ${r.none ? 'none' : r.piece}`)
     if (r.none) {
       if (PLACEHOLDER_RE.test(r.why)) problems.push('REUSE: none-without-why — say why the plan creates no new piece')
       continue
@@ -94,7 +122,10 @@ export function runReuseCheck({ args, repoRoot }) {
       oneImport = false
     }
   }
-  const { ok, lines } = checkPlanReuse({ planPath, planText, registry, oneImport })
+  // --stylesheets=<globs> replaces reuse.componentStylesheets (tests).
+  const stylesheets = typeof args.stylesheets === 'string' ? args.stylesheets.split(',').filter(Boolean) : undefined
+  const ui = scopeTouchesUi({ planText, repoRoot, stylesheets })
+  const { ok, lines } = checkPlanReuse({ planPath, planText, registry, oneImport, ui })
   for (const l of lines) (ok ? console.log : console.error)(l)
   return ok ? 0 : 1
 }

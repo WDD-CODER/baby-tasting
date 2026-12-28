@@ -1,6 +1,6 @@
 ---
 name: techdebt
-description: Tech-debt audit for baby-tasting — dead code, duplicated logic, style-rule violations (banned state types, untyped escape hatches, lint rules), oversized components or modules, leftover TODO/FIXME and security leftovers — written as a dated report with a 7-report trend. Use before a PR, after a large feature, at session end, from `/refactor`, by the nightly maintenance job, or when the user says "audit", "tech debt", "cleanup", "dead code" or "check todos".
+description: Tech-debt audit for baby-tasting — dead code, duplicated logic, style-rule violations (banned state types, untyped escape hatches, lint rules), oversized components or modules, leftover TODO/FIXME and security leftovers — written as a dated report with a 7-report trend. Use before a PR, after a large feature, at session end, by the nightly maintenance job, or when the user says "audit", "tech debt", "cleanup", "dead code" or "check todos".
 allowed-tools: Bash(node scripts/techdebt-report.mjs *) Bash(npm run lint *)
 context: fork
 model: sonnet
@@ -44,6 +44,8 @@ Run the tools that exist before reading code by hand — they are faster and don
 - anything that looks like a temporary auth bypass or a hardcoded key — these are **blocking** and go to the top of the report
 
 Then read for what tools can't see: copied logic blocks that belong in the project's shared utilities, imperative state that the project's state rules would derive instead.
+
+A refactor commit changes structure only, one concern per commit: a bug found on the way is a separate fix.
 
 Fix only what is mechanical and safe in this scope (unused imports, commented-out code, stray `console.log`). Anything that changes behaviour is a finding, not a fix — it becomes a `[ ]` in the report for a plan to pick up.
 

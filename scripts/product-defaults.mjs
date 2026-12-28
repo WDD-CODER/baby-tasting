@@ -18,9 +18,16 @@
  * propose  appends a `proposed` entry (ignored by every check). Exit 1 on a refusal (nothing written), 2 on bad usage.
  */
 import { spawnSync } from 'node:child_process'
-import { appendProposed, addEntry, turnOn, turnOff, addRemark, readContract, TRIGGERS, CUSTOM_TRIGGER, CONTRACT_PATH } from './lib/product-defaults.mjs'
-import { isEntry } from './kit-checks.mjs'
-import { main as debtMain } from './debt-baseline.mjs'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { ensureScriptDeps } from './lib/script-deps.mjs'
+
+// A fresh copy of the project has no scripts/node_modules: install it before the modules that load picomatch.
+const DEPS = ensureScriptDeps(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
+if (DEPS.state === 'failed') console.error(`DEFAULTS: ${DEPS.why}`)
+const { appendProposed, addEntry, turnOn, turnOff, addRemark, readContract, TRIGGERS, CUSTOM_TRIGGER, CONTRACT_PATH } = await import('./lib/product-defaults.mjs')
+const { isEntry } = await import('./kit-checks.mjs')
+const { main: debtMain } = await import('./debt-baseline.mjs')
 
 const TRIG = [...Object.keys(TRIGGERS), CUSTOM_TRIGGER].join('|')
 const USAGE = [

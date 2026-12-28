@@ -5,10 +5,11 @@
  *
  *   node scripts/brain.mjs digest   --run <name> [--dry-run]    the documents of a run, as JSON lines (nothing is sent)
  *   node scripts/brain.mjs send     --run <name> [--final-gate <text>]       runs, plans and events of a run
- *   node scripts/brain.mjs send     --grades --run <name>        the run's rows of docs/brain/decision-grades.jsonl
  *   node scripts/brain.mjs send     --toil --run <name>          .claude/sessions/toil-<run>.json (the Planner's by-hand lines)
  *   node scripts/brain.mjs send     --lesson-file <file>         one lesson { role, title, text, why } for the kit (lessonsIn)
- *   node scripts/brain.mjs backfill [--dry-run]                  every past status.json of this project, once (idempotent)
+ *   node scripts/brain.mjs send     --ship <record.json>         a solo /ship's record (ship-prep.mjs --record solo)
+ *   node scripts/brain.mjs backfill [--root <project>] [--dry-run]  every past run of the project once, its calls.csv
+ *                                                                costs included (planStages); idempotent by _id
  *   node scripts/brain.mjs setup    [--dry-run]                  installs the driver into <home>/.kit-brain (no project folder is touched)
  *   node scripts/brain.mjs check                                 connects with KIT_BRAIN_URI: insert allowed, read denied
  *   node scripts/brain.mjs queue                                 lists the documents still waiting to be sent
@@ -19,15 +20,19 @@
  * Flags: --root <folder> (default: the folder above scripts/), --home, --driver <module.mjs> (tests: the stub driver).
  * `send` always exits 0 (a failure queues the documents); exit 2 = bad arguments, 1 = `check`, `setup` or `digest` could not finish.
  * Node built-ins only; the driver is loaded from <home>/.kit-brain/node_modules only when a send is attempted.
+ * Under `node --test` (NODE_TEST_CONTEXT) with no stub driver nothing is sent (`test run: not sent`): the documents queue
+ * only in a KIT_BRAIN_HOME under the OS temp folder (else a temp folder of their own), never in the developer's queue.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { COLLECTIONS, SCHEMA, digestRun, gradeDocs, toilDocs, lessonDoc, machineId, projectInfo, tokensForRun, brainHome, loadDriver } from './lib/brain-doc.mjs'
+import { COLLECTIONS, SCHEMA, digestRun, toilDocs, lessonDoc, planStageDocs, soloDoc, machineId, projectInfo, tokensForRun, brainHome, loadDriver } from './lib/brain-doc.mjs'
+import { measureRun } from './lib/run-measure.mjs'
 
 const DB_NAME = 'kitbrain'
-const BOOLEAN = new Set(['dry-run', 'grades', 'toil'])
+const BOOLEAN = new Set(['dry-run', 'toil'])
 
 function parse(argv) {
   const out = { _: [] }
@@ -84,11 +89,14 @@ export function runItems(root, run, { finalGate = null } = {}) {
   const status = file ? readJson(file) : null
   if (!status || typeof status !== 'object' || !status.plans) return null
   const t = status.startedAt && status.finishedAt ? tokensForRun({ root, startedAt: status.startedAt, finishedAt: status.finishedAt, home: process.env.KIT_BRAIN_TRANSCRIPTS_HOME || undefined }) : { tokens: null, note: 'tokens: the run has not finished' }
-  const { docs } = digestRun(status, { root, run, finalGate, tokens: t.tokens, tokensNote: t.note })
+  const { ctx, docs } = digestRun(status, { root, run, finalGate, tokens: t.tokens, tokensNote: t.note })
+  // The per-plan stage costs of calls.csv beside status.json (lib/run-measure.mjs): sent with the run's other facts.
+  docs.planStages = planStageDocs(measureRun(dirname(file), { root }), ctx)
   return COLLECTIONS.flatMap((c) => (docs[c] ?? []).map((doc) => ({ collection: c, doc })))
 }
 
-const gradeItems = (root, run) => gradeDocs(readJsonl(join(root, 'docs', 'brain', 'decision-grades.jsonl')), { root, run }).map((doc) => ({ collection: 'grades', doc }))
+/** The plan rows (planStages of kind plan) among the items. */
+const planRows = (items) => items.filter((i) => i.collection === 'planStages' && i.doc.kind === 'plan').length
 
 // ---------------------------------------------------------------------------------------------------- the queue
 
@@ -106,12 +114,45 @@ export function queued(home) {
 // A write error that names which documents failed (so the others can be told apart), or a duplicate key.
 const isWriteError = (e) => e?.code === 11000 || Array.isArray(e?.writeErrors) || e?.name === 'MongoBulkWriteError' || e?.name === 'MongoServerError'
 const isDuplicate = (e) => e?.code === 11000 || /E11000/.test(String(e?.message ?? ''))
+// A role without INSERT on a collection (code 13): every document of it fails the same way, so it is not retried one by one.
+const isDenied = (e) => e?.code === 13 || e?.codeName === 'Unauthorized' || /not allowed to do action \[insert\]/.test(String(e?.message ?? ''))
+const deniedReason = (list) => `the writer may not insert into ${list.join(', ')} — add INSERT on ${list.length > 1 ? 'them' : 'it'} to the brainInsert role: docs/agent/kit-brain.md, Setup step 2`
+
+/** True when the folder is the OS temp folder or under it (both sides resolved; case-blind on Windows). */
+export function underTemp(folder) {
+  const real = (p) => {
+    try {
+      return realpathSync(resolve(p))
+    } catch {
+      return resolve(p)
+    }
+  }
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const f = norm(real(folder))
+  return [tmpdir(), real(tmpdir())].map(norm).some((t) => f === t || f.startsWith(t.endsWith(sep) ? t : t + sep))
+}
+
+/** A test run's send: the documents go to the queue of `home` (a temp folder) and nothing is loaded or sent. */
+function testQueue(items, home) {
+  const dir = queueDir(home)
+  mkdirSync(dir, { recursive: true })
+  for (const it of items) writeFileSync(join(dir, fileName(it.doc._id)), JSON.stringify(it))
+  return { sent: 0, drained: 0, queued: items.length, reason: 'test run: not sent' }
+}
 
 /**
  * Writes the items to the queue first (so a crash loses nothing), then tries to send the whole queue, oldest first.
  * Returns { sent, drained, queued, reason }: new documents sent, older queued ones sent, new documents still queued.
  */
 export async function deliver(items, { home, driverPath, uri, timeoutMs }) {
+  // Inside a test run (`node --test` sets NODE_TEST_CONTEXT for its children) with no stub driver, nothing reaches a real
+  // store: the documents are queued in the test's own brain home when it is under the OS temp folder (else in a temp
+  // folder of their own, never the developer's queue); a driver is loaded only from a temp home that holds one (a fixture).
+  if (process.env.NODE_TEST_CONTEXT && !driverPath) {
+    const own = home || process.env.KIT_BRAIN_HOME || ''
+    if (!own || !underTemp(own)) return testQueue(items, join(tmpdir(), 'kit-brain-test-run'))
+    if (!existsSync(join(brainHome(own), 'node_modules', 'mongodb'))) return testQueue(items, own)
+  }
   const dir = queueDir(home)
   mkdirSync(dir, { recursive: true })
   const fresh = new Set()
@@ -126,6 +167,7 @@ export async function deliver(items, { home, driverPath, uri, timeoutMs }) {
     return result
   }
   const done = new Set()
+  const denied = []
   const markSent = (name) => {
     if (done.has(name)) return
     done.add(name)
@@ -154,6 +196,7 @@ export async function deliver(items, { home, driverPath, uri, timeoutMs }) {
           await coll.insertMany(list.map((x) => x.doc), { ordered: false })
           for (const x of list) markSent(x.name)
         } catch (e) {
+          if (isDenied(e)) { denied.push(collection); continue }
           if (!isWriteError(e)) throw e
           // Some documents may be there already (E11000 = sent before): tell them apart one by one.
           for (const x of list) {
@@ -179,6 +222,8 @@ export async function deliver(items, { home, driverPath, uri, timeoutMs }) {
   } finally {
     clearTimeout(timer)
   }
+  // A refused collection is the cause to name first: the Human can fix it, a time-out or a generic line hides it.
+  if (denied.length) result.reason = result.reason && !/not allowed to do action/.test(result.reason) ? `${deniedReason(denied)}; ${result.reason}` : deniedReason(denied)
   if (result.queued > 0) result.reason ??= 'not all documents were accepted'
   return result
 }
@@ -222,10 +267,13 @@ async function main(argv) {
       const lesson = readJson(resolve(flags['lesson-file']))
       if (!lesson || typeof lesson.text !== 'string' || typeof lesson.title !== 'string') return bad('--lesson-file must be a JSON file with { role, title, text, why }')
       items = [{ collection: 'lessonsIn', doc: lessonDoc(lesson, { root }) }]
+    } else if (typeof flags.ship === 'string') {
+      const record = readJson(resolve(flags.ship))
+      if (!record || record.kind !== 'solo') return bad('--ship must be a JSON file with a solo record (ship-prep.mjs --record solo)')
+      items = [{ collection: 'solo', doc: soloDoc(record, { root }) }]
     } else {
-      if (!run) return bad('send needs --run <name> (or --lesson-file <file>)')
-      if (flags.grades) items = gradeItems(root, run)
-      else if (flags.toil) {
+      if (!run) return bad('send needs --run <name> (or --lesson-file <file>, --ship <file>)')
+      if (flags.toil) {
         const lines = readJson(join(root, '.claude', 'sessions', `toil-${run}.json`))
         if (!Array.isArray(lines) || !lines.length) return finish('BRAIN: nothing to send (no toil lines)', 0)
         items = toilDocs(lines, { root, run }).map((doc) => ({ collection: 'toil', doc }))
@@ -240,10 +288,10 @@ async function main(argv) {
 
   if (cmd === 'backfill') {
     const runs = pastRuns(root)
-    if (flags['dry-run']) return finish([`BRAIN: backfill dry run — ${runs.length} run(s)`, ...runs.map((r) => `  ${r}`)].join('\n'), 0)
     const items = runs.flatMap((r) => runItems(root, r) ?? [])
-    items.push(...gradeItems(root, null))
-    return finish(line(await deliver(items, { home, driverPath, uri, timeoutMs })), 0)
+    const head = `BACKFILL: ${runs.length} runs, ${planRows(items)} plan rows`
+    if (flags['dry-run']) return finish([head, ...runs.map((r) => `  ${r}`), 'BRAIN: backfill dry run — nothing sent'].join('\n'), 0)
+    return finish(`${head}\n${line(await deliver(items, { home, driverPath, uri, timeoutMs }))}`, 0)
   }
 
   if (cmd === 'queue') {

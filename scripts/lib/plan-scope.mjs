@@ -136,8 +136,8 @@ export function isSiblingTest(file, scopeGlobs, matchGlobs) {
 /**
  * The changed test files the gate refuses, each with its reason. A test file passes when a scope line names a test
  * location that lists it, or when it is a sibling test of a file the scope covers — its assertions may change too (the
- * Human's rule A, 2026-11-12): a plan that changes how a tested file behaves must change its test. Whether a changed
- * assertion is explained by the plan is the reviewer's `weakened test` check, not this gate's.
+ * Human's rule A, 2026-11-12): a plan that changes how a tested file behaves must change its test. An assertion
+ * made weaker is not refused here: the run lists it under Decided without you.
  */
 export function testRefusals(files, scopeGlobs, matchGlobs) {
   const listed = testScopeGlobs(scopeGlobs)

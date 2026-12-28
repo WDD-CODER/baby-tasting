@@ -2,6 +2,7 @@
 
 Status: draft | active | done
 Depends-on: none | NNN, MMM — the plans that must be merged before this one starts (`scope-check --deps` flags a plan without this line; `take-plan` refuses while one is not merged; `plan-order` computes the run order from it)
+Caused-by: NNN | unknown — only on a plan that fixes a bug, QA finding, failure or regression: the plan whose merge caused it (`scope-check --caused-by`; the run that merged it gets a Checker miss)
 Snapshot: [origin/main SHA the plan was verified against — leave filled in if the author already set it; save-plan only fills this when empty, never overwrites]
 
 ## Problem Statement
@@ -82,8 +83,19 @@ line or file this plan names was removed, renamed or rewritten).
 <!-- One line per new shared piece (component, class, token, helper) the plan creates; read docs/brain/inventory.md first.
      Rungs: 1 use as is · 2 use with existing inputs · 3 extend the family · 4 new family (why: required).
      family: a ### heading of docs/brain/component-families.md, or none (rung 4 only).
-     Nothing new: one line "- none — <why>". Checked by node scripts/scope-check.mjs --reuse --plan=<path>. -->
-- [new piece] — family: [family-id | none] — rung: [1-4] — why: [one line; required for rung 4]
+     Nothing new: one line "- none — <why>". Checked by node scripts/scope-check.mjs --reuse --plan=<path>.
+     Scope touches a component stylesheet or template: every row also ends "— uses: .c-input, --space-md" (the engine
+     classes and tokens the UI uses), or "uses: none (<why>)". -->
+- [new piece] — family: [family-id | none] — rung: [1-4] — why: [one line; required for rung 4] — uses: [.class, --token — UI plans only]
+
+## Adopt Check
+<!-- Only when the Reuse Check has a rung-4 row or the scope writes a package.json: one line per such capability,
+     facts from node scripts/adopt-facts.mjs --pkg=<name>; procedure in docs/agent/adopt-check.md.
+     verdict: adopt | wrap | build | skip (skip = domain logic, no search). At most 3 candidates (candidate + 2 considered).
+     A GPL / AGPL / unknown licence on adopt or wrap also needs "license-ok: Human YYYY-MM-DD".
+     Nothing triggers: one line "- none — why: <one line>". Checked by node scripts/scope-check.mjs --adopt --plan=<path>. -->
+- [capability] — candidate: [package] — considered: [package, package] — verdict: [adopt | wrap | build] — license: [spdx] — why: [one line]
+- [capability] — verdict: skip — why: [one line]
 
 ## Defaults
 <!-- One line per `on` product default the plan triggers (docs/project/product-defaults.md); none triggered: leave empty.
@@ -95,6 +107,12 @@ line or file this plan names was removed, renamed or rewritten).
 ## UI/UX Notes
 - [Layout expectations, Hebrew RTL text considerations]
 - [Which keys are needed in `(not set)`]
+
+## Mockups
+<!-- When the scope changes a page, template or stylesheet: one row per new or changed page (docs/agent/mockups.md). A small
+     variant of an existing piece, or no visible change: "- none — <what differs, in plain words>". Every control is named in
+     "does:". Never write a "Mockups-approved:" line. Checked by node scripts/scope-check.mjs --mockups --plan=<path>. -->
+- [id] — page: [page] — [new | change] — file: plans/mockups/[NNN]/[id].html — covers: [the files the builder may change for it] — does: [what each click does]
 
 ## Atomic Sub-tasks
 

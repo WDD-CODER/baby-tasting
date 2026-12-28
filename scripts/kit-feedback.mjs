@@ -16,6 +16,11 @@
  * `KIT_FEEDBACK: sent to the kit brain` (or `queued for the kit brain (…)` when the send could not finish; the queue
  * retries it). Optional --role <role> and --why "<one line>" travel with it. Without KIT_BRAIN_URI nothing changes.
  *
+ * --cause-key <key> names the stable cause the lesson answers (`gate-fail:lint:lib`, `park:fix rounds used up`,
+ * `inv:INV-2` — core/scripts/lib/lesson-rules.mjs). It goes through the same refusals and travels with the
+ * lesson (a `Cause key:` line in the entry; `(cause <key>)` at the end of `why` for the brain), so the kit's ledger groups
+ * the lessons of every project by key and offers one to the kit once 2 projects sent it.
+ *
  * Needs `gh` signed in (pull-request path only). Node built-ins only. Exit 0 = sent (or dry run), 2 = refused or bad input, 1 = gh failed.
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -111,11 +116,15 @@ function main(argv) {
   if (!title || !text || !String(text).trim()) refuse('--title and --text (or --text-file) are required')
   const cfg = readJson(join(root, '.kit', 'config.json')) ?? readJson(join(root, 'kit.config.json')) ?? {}
   if (flags.role !== undefined && !/^[a-z][a-z-]{0,39}$/.test(String(flags.role))) refuse('--role takes a role name (lower-case letters and dashes, e.g. builder, check-bugs)')
-  const why = privacyProblem(`${title}\n${text}\n${flags.why ?? ''}\n${flags.role ?? ''}`, cfg, basename(root))
+  const causeKey = flags['cause-key'] === undefined ? null : String(flags['cause-key']).trim()
+  if (causeKey !== null && !/^[a-z][a-z-]{1,20}:[a-zA-Z0-9][\w ./:*-]{0,79}$/.test(causeKey)) refuse('--cause-key is a stable cause key such as gate-fail:lint:lib or park:fix rounds used up (core/scripts/lib/lesson-rules.mjs)')
+  const why = privacyProblem(`${title}\n${text}\n${flags.why ?? ''}\n${flags.role ?? ''}\n${causeKey ?? ''}`, cfg, basename(root))
   if (why) refuse(`refused — ${why}. Write the lesson without project names, repository names, project paths or code.`)
   // A machine set up for the kit brain sends the lesson there (no pull request, no push rights on the kit repository).
   if (process.env.KIT_BRAIN_URI) {
-    const lesson = { role: flags.role ? String(flags.role) : null, title, text: String(text).trim(), why: flags.why ? String(flags.why) : '' }
+    // The brain keeps 500 characters of `why`: the reason is cut first, so the `(cause <key>)` suffix always survives.
+    const whyText = `${flags.why ? String(flags.why).slice(0, causeKey ? 380 : 500) : ''}${causeKey ? ` (cause ${causeKey})` : ''}`.trim()
+    const lesson = { role: flags.role ? String(flags.role) : null, title, text: String(text).trim(), why: whyText, ...(causeKey ? { causeKey } : {}) }
     if (flags['dry-run']) {
       process.stdout.write(`KIT_FEEDBACK: dry run — would send to the kit brain (KIT_BRAIN_URI is set), nothing sent\n--- lesson ---\n${JSON.stringify(lesson, null, 2)}\n`)
       return
@@ -130,7 +139,7 @@ function main(argv) {
   const slug = slugOf(title)
   const branch = `feedback/${date}-${slug}`
   const path = `feedback/inbox/${date}-${slug}.md`
-  const body = entryFile(date, slug, title, String(text))
+  const body = entryFile(date, slug, title, causeKey ? `${String(text).trim()}\n\nCause key: ${causeKey}` : String(text))
   const calls = [
     ['api', `repos/${repo}`, '--jq', '.default_branch'],
     ['api', `repos/${repo}/git/ref/heads/<default>`, '--jq', '.object.sha'],

@@ -1,7 +1,11 @@
 /**
  * The diff checks: every check under scripts/lib/checks/ on what the branch adds, then the debt ratchet.
  *
- *   node scripts/kit-checks.mjs [--base <ref>] [--plan <path>] [--config <json file>] [--json]
+ *   node scripts/kit-checks.mjs [--base <ref>] [--plan <path>] [--config <json file>] [--json] [--paydown]
+ *
+ * --paydown  only the debt report: per kind its total and baseline, then the files with the most (a cleanup plan's list)
+ * The ratchet is scoped to the diff: a kind over the baseline fails only when the branch counts more than its base's
+ * tree (counted in a temporary worktree); debt the base already had prints one KIT_DEBT_INHERITED note instead.
  *
  * --base     the ref the branch is compared with (default origin/<git.mainBranch>); the diff is the working tree against
  *            the merge base, plus untracked files (scripts/lib/diff-items.mjs)
@@ -18,11 +22,13 @@
  * builder that edits its branch's copy cannot pass the plan gate with it. A check module is shaped as
  * scripts/lib/checks/README.md says.
  */
-import { readdirSync, readFileSync, existsSync, realpathSync } from 'node:fs'
+import { readdirSync, readFileSync, existsSync, realpathSync, mkdtempSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
+import { tmpdir } from 'node:os'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { addedItems } from './lib/diff-items.mjs'
-import { normalizeCounts, readBaseline, compare } from './lib/debt-baseline.mjs'
+import { normalizeCounts, readBaseline, compare, splitRaised, paydownLines } from './lib/debt-baseline.mjs'
 
 /** The project settings the checks read, rendered from kit.config.json. Later plans add keys. */
 export const CHECKS_CONFIG = {
@@ -36,11 +42,19 @@ export const CHECKS_CONFIG = {
 
 export const CHECKS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'lib', 'checks')
 
+// Checks that live beside the other libs; each runs wherever the check it follows is installed.
+const BESIDE = [
+  { after: 'style-raw-values.mjs', file: '../style-local-control.mjs' },
+  { after: 'inventory-fresh.mjs', file: '../ui-spec-lint.mjs' },
+]
+
 /** Every check module, sorted by file name: [{ id, run?, counts?, file }]. A module without an id throws naming it. */
 export async function loadChecks(dir = CHECKS_DIR) {
   if (!existsSync(dir)) return []
   const out = []
-  for (const f of readdirSync(dir).filter((x) => x.endsWith('.mjs')).sort()) {
+  const found = readdirSync(dir).filter((x) => x.endsWith('.mjs')).sort()
+  for (const b of BESIDE) if (found.includes(b.after) && existsSync(join(dir, b.file))) found.push(b.file)
+  for (const f of found) {
     const mod = await import(pathToFileURL(join(dir, f)).href)
     const check = mod.default ?? mod
     if (!check || typeof check.id !== 'string' || !check.id) throw new Error(`scripts/lib/checks/${f} exports no check id`)
@@ -70,8 +84,31 @@ export async function collectCounts(checks, ctx) {
   return normalizeCounts(...parts)
 }
 
+const gitIn = (cwd, ...a) => spawnSync('git', a, { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
+
+/**
+ * The debt counts of the base's tree (the merge base of `base` and HEAD), counted in a temporary detached worktree
+ * that is removed again. Only run when a kind rose over the baseline: it tells the branch's own debt from debt the
+ * base already had (an earlier plan merged into the run branch).
+ */
+export async function countsAtBase(checks, ctx, base) {
+  const mb = gitIn(ctx.root, 'merge-base', base, 'HEAD')
+  const sha = mb.stdout.trim()
+  if (mb.status !== 0 || !sha) throw new Error(`no merge base of ${base} and HEAD`)
+  const dir = mkdtempSync(join(tmpdir(), 'kit-debt-base-'))
+  const add = gitIn(ctx.root, 'worktree', 'add', '--detach', '--quiet', dir, sha)
+  try {
+    if (add.status !== 0) throw new Error(`git worktree add: ${String(add.stderr).trim().split('\n').pop()}`)
+    return await collectCounts(checks, { ...ctx, root: dir, items: null, note: () => {} })
+  } finally {
+    gitIn(ctx.root, 'worktree', 'remove', '--force', dir)
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+    gitIn(ctx.root, 'worktree', 'prune')
+  }
+}
+
 function parseArgs(argv) {
-  const o = { base: null, plan: null, config: null, json: false }
+  const o = { base: null, plan: null, config: null, json: false, paydown: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const val = () => {
@@ -85,6 +122,7 @@ function parseArgs(argv) {
     else if (a.startsWith('--plan=')) o.plan = a.slice(7)
     else if (a === '--config') o.config = val()
     else if (a === '--json') o.json = true
+    else if (a === '--paydown') o.paydown = true
     else throw new Error(`unknown argument ${a}`)
   }
   return o
@@ -96,7 +134,7 @@ export async function main(argv = process.argv.slice(2), root = process.cwd(), p
     o = parseArgs(argv)
   } catch (e) {
     print(`KIT_CHECKS: refused — ${e.message}`)
-    print('usage: node scripts/kit-checks.mjs [--base <ref>] [--plan <path>] [--config <json file>] [--json]')
+    print('usage: node scripts/kit-checks.mjs [--base <ref>] [--plan <path>] [--config <json file>] [--json] [--paydown]')
     return 2
   }
   const config = loadConfig(root, o.config)
@@ -128,18 +166,36 @@ export async function main(argv = process.argv.slice(2), root = process.cwd(), p
     }
   }
   let raised = []
+  let inherited = []
   try {
     const current = await collectCounts(checks, ctx)
-    raised = compare(current, readBaseline(root, config.debtBaseline)).raised
+    const baseline = readBaseline(root, config.debtBaseline)
+    if (o.paydown) {
+      for (const l of paydownLines(current, baseline)) print(l)
+      return 0
+    }
+    raised = compare(current, baseline).raised
+    // The ratchet is scoped to the diff: a kind over the baseline fails only when this branch's tree counts more than
+    // its base's. Debt the base already had (earlier merges) is one note, never this branch's failure.
+    if (raised.length) {
+      try {
+        const split = splitRaised(raised, current, await countsAtBase(checks, ctx, base))
+        raised = split.own
+        inherited = split.inherited
+      } catch (e) {
+        print(`KIT_CHECKS: note — the base's debt could not be counted (${e.message}); every raised kind counts as this branch's`)
+      }
+    }
   } catch (e) {
     errors.push(e.message)
   }
   for (const f of findings) print(`KIT_CHECK: ${f.rule} ${f.file}:${f.line} — ${f.hint}`)
   for (const r of raised) print(`KIT_DEBT: ${r.kind} ${r.old} → ${r.now} — new in ${r.files.join(', ') || '(no single file)'}; reuse the existing piece or remove the copy`)
+  for (const r of inherited) print(`KIT_DEBT_INHERITED: ${r.kind} ${r.old} → ${r.now} — already ${r.base} on ${base}, not added by this branch; pay it down in its own change (node scripts/kit-checks.mjs --paydown), never by raising the baseline`)
   for (const e of errors) print(`KIT_CHECK: error — ${e}`)
   const ok = !findings.length && !raised.length && !errors.length
   print(ok ? `KIT_CHECKS: ok (${checks.length} checks)` : `KIT_CHECKS: fail (${findings.length} findings, ${raised.length} debt kinds raised${errors.length ? `, ${errors.length} errors` : ''})`)
-  if (o.json) print(`KIT_CHECKS_JSON ${JSON.stringify({ ok, checks: checks.map((c) => c.id), findings, raised, errors })}`)
+  if (o.json) print(`KIT_CHECKS_JSON ${JSON.stringify({ ok, checks: checks.map((c) => c.id), findings, raised, inherited, errors })}`)
   return ok ? 0 : 1
 }
 

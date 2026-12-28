@@ -233,7 +233,7 @@ export async function sweep(opts) {
             if (declared.has(name)) await runSteps(pg, declared.get(name).steps)
             const rec = await pg.evaluate(collectPage, { tokenPrefixes: settings.tokenPrefixes })
             const tokens = tokensOn ? { color: new Set(rec.tokens.color), fontSize: new Set(rec.tokens.fontSize), radius: new Set(rec.tokens.radius) } : null
-            const m = measure(rec, { direction: settings.uiDirection, oneRow: !!page.oneRow, touch: vp.width <= PHONE_MAX, tokens })
+            const m = measure(rec, { direction: settings.uiDirection, oneRow: !!page.oneRow, touch: vp.width <= PHONE_MAX, phone: vp.width <= PHONE_MAX, tokens })
             for (const n of m.notes) if (!notes.includes(n)) notes.push(n)
             const sub = { layer: 'sweep', page: page.slug, state: name, widths: [vp.width] }
             const mine = m.findings.map((f) => ({ ...f, ...sub, source: locate(f.component) }))

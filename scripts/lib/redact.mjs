@@ -1,7 +1,7 @@
 /**
  * Redaction for the checker finders: the plan as a finder sees it, without the builder's own claims.
  *
- *   import { redactPlan, hasExecutionNotes } from './redact.mjs'
+ *   import { redactPlan } from './redact.mjs'
  *   const text = redactPlan(planText)
  *
  * The builder writes its evidence and decisions into the plan's `## Execution Notes`; a finder that reads "tests pass,
@@ -12,11 +12,6 @@
 
 const NOTES_HEADING = /^##[ \t]+Execution Notes[ \t]*$/i
 const ANY_H2 = /^##[ \t]+\S/
-
-/** True when the text has an `## Execution Notes` heading. */
-export function hasExecutionNotes(text) {
-  return String(text ?? '').split(/\r?\n/).some((l) => NOTES_HEADING.test(l))
-}
 
 /** The plan text without its `## Execution Notes` section(s); line endings are kept as they were. */
 export function redactPlan(text) {

@@ -1,14 +1,15 @@
 /**
- * Ledger integrity check for plans/ vs .claude/todo.md + session briefs.
+ * Ledger integrity check for plans/ vs .claude/todo.md.
  *
  * Hard failure (exit 1): any plans/*.plan.md path referenced in todo.md Plan
- * sections or brief Parent plan lines that does not resolve on disk.
+ * sections that does not resolve on disk.
  * Advisory (exit 0 if no hard failures): duplicate NNN prefixes, unnumbered
  * / legacy stray filenames under plans/.
  *
  * Usage:
  *   node scripts/plan-ledger-check.mjs
  *   node scripts/plan-ledger-check.mjs --json
+ *   node scripts/plan-ledger-check.mjs --verbose   (lists each duplicate NNN; by default one count line)
  */
 import { readFileSync, readdirSync, statSync, existsSync } from 'fs'
 import { resolve, dirname, join, relative, basename } from 'path'
@@ -18,7 +19,6 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
 const plansDir = join(repoRoot, 'plans')
 const todoPath = join(repoRoot, '.claude', 'todo.md')
-const sessionsDir = join(repoRoot, '.claude', 'sessions')
 
 const args = Object.fromEntries(
   process.argv.slice(2).map(arg => {
@@ -39,17 +39,6 @@ function listPlanFiles(dir) {
     const full = join(dir, entry)
     if (statSync(full).isDirectory()) out.push(...listPlanFiles(full))
     else if (entry.endsWith('.plan.md')) out.push(full)
-  }
-  return out
-}
-
-function listBriefFiles(dir) {
-  if (!existsSync(dir)) return []
-  const out = []
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry)
-    if (statSync(full).isDirectory()) out.push(...listBriefFiles(full))
-    else if (entry === 'brief.md') out.push(full)
   }
   return out
 }
@@ -125,46 +114,6 @@ function collectTodoPlanRefs(todoText) {
   return out
 }
 
-function collectBriefParentRefs(briefFiles) {
-  const refs = []
-  for (const file of briefFiles) {
-    let text = ''
-    try {
-      text = readFileSync(file, 'utf8')
-    } catch {
-      continue
-    }
-    const rel = relative(repoRoot, file).replace(/\\/g, '/')
-    const lines = text.split(/\r?\n/)
-    for (let i = 0; i < lines.length; i++) {
-      if (!/^##\s+Parent plan\b/i.test(lines[i])) continue
-      // Value may be same line after heading, or the next non-empty line
-      let value = lines[i].replace(/^##\s+Parent plan\s*:?\s*/i, '').trim()
-      if (!value) {
-        for (let j = i + 1; j < lines.length; j++) {
-          const next = lines[j].trim()
-          if (!next) continue
-          if (/^##\s+/.test(next)) break
-          value = next
-          break
-        }
-      }
-      value = value.replace(/^`+|`+$/g, '').trim()
-      if (!value) continue
-      if (/^none\b/i.test(value) || /\(ad-hoc\)/i.test(value)) continue
-      const planMatch = value.match(PLAN_PATH_RE)
-      if (planMatch) {
-        for (const raw of planMatch) {
-          refs.push({ source: rel, heading: 'Parent plan', path: normalizePlanRef(raw) })
-        }
-      } else if (value.includes('plans/') || value.endsWith('.plan.md')) {
-        refs.push({ source: rel, heading: 'Parent plan', path: normalizePlanRef(value) })
-      }
-    }
-  }
-  return refs
-}
-
 function findDuplicatesAndStrays(planFiles) {
   const byNnn = new Map()
   const strays = []
@@ -203,8 +152,6 @@ if (!existsSync(todoPath)) {
 
 const todoText = readFileSync(todoPath, 'utf8')
 const todoRefs = collectTodoPlanRefs(todoText)
-const briefRefs = collectBriefParentRefs(listBriefFiles(sessionsDir))
-const allRefs = [...todoRefs, ...briefRefs]
 
 const planFiles = listPlanFiles(plansDir)
 const planFilesByBase = new Map()
@@ -218,7 +165,7 @@ const missing = []
 const checked = []
 const seenPath = new Set()
 
-for (const ref of allRefs) {
+for (const ref of todoRefs) {
   const { norm, exists, resolved } = resolvePlanRef(ref.path, planFilesByBase)
   checked.push({ ...ref, path: norm, exists, resolved })
   if (!exists) {
@@ -259,10 +206,12 @@ if (args.json) {
   if (duplicates.length === 0) {
     console.log('  duplicate NNNs: none')
   } else {
-    console.log(`  duplicate NNNs: ${duplicates.length} (advisory)`)
-    for (const d of duplicates) {
-      console.log(`  - NNN ${d.nnn} used by ${d.files.length} files:`)
-      for (const f of d.files) console.log(`      ${f}`)
+    console.log(`  duplicate NNNs: ${duplicates.length} (advisory${args.verbose ? '' : '; --verbose lists them'})`)
+    if (args.verbose) {
+      for (const d of duplicates) {
+        console.log(`  - NNN ${d.nnn} used by ${d.files.length} files:`)
+        for (const f of d.files) console.log(`      ${f}`)
+      }
     }
   }
 

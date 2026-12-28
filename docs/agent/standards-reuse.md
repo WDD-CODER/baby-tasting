@@ -35,6 +35,22 @@ Every plan lists each new piece it creates, the family it searched and the rung:
 
 Rungs 1–3 name a registry family; rung 4 needs `why:`.
 
+When the plan's scope touches a component stylesheet or a template (and `reuse.componentStylesheets` is set), every row
+also names the engine classes or tokens the UI uses, not only a component:
+
+```markdown
+- Supplier picker — family: search-combobox — rung: 2 — why: its filter input covers it — uses: .c-input, --space-md
+- none — copy change only — uses: none (no styling)
+```
+
+## Plans — an adopted package (the `## Adopt Check` section)
+
+A rung-4 row or a new dependency gets an `## Adopt Check` row: is there a maintained package that already does it
+(`docs/agent/adopt-check.md`, checked by `node scripts/scope-check.mjs --adopt --plan=<path>`). An `adopt` or `wrap`
+verdict goes through one wrapper in the shared code: the plan adds a Reuse Check row for the wrapper (rung 4, a new
+family) and its family entry in the registry. Pages and features import the wrapper, never the package, so replacing
+the package later changes one place.
+
 ## Plans — the `## Defaults` section
 
 A behaviour the project decided once lives in `docs/project/product-defaults.md`, never in each plan. Every `on` default a plan
@@ -42,6 +58,24 @@ triggers gets one row: `- <id> — applies — how: <piece>` or `- <id> — exce
 "call X in every feature", move it into the shared base (the form base owns the leave question, the single write path owns
 the log entry): structure over reminders. `node scripts/scope-check.mjs --defaults --plan=<path>` fails a plan without the
 row. The inventory's `## Defaults (on)` block lists each `on` default with its rule and piece.
+
+## Plans — the page recipe and the look (`reuse.pageRecipesDoc`, `reuse.designDoc`)
+
+Families say which piece to reuse; they do not say what a whole page or panel is made of. A project that keeps page
+recipes (`### <id>` sections with `- built from:` and `- states:`) names that file in `reuse.pageRecipesDoc`, and the file
+of its look (surfaces, engine classes, dialog rules) in `reuse.designDoc`. Then:
+
+- A plan names, under `## UI/UX Notes`, the recipe of each page it adds or changes, a new panel or popup included:
+  `Page recipe: <id> — <page>`; `new — <why>` when none fits (the Human decides); `none — no screen: <why>` only for a
+  piece no one looks at. `node scripts/scope-check.mjs --recipe --plan=<path>` checks the lines (`RECIPE: ok | bad`).
+- The orchestrator hands the builder `DESIGN` (the look) and `PAGE_RECIPE` (each named recipe's rule, pieces and states).
+- The gate check `page-recipe` fails a branch that adds a component while its plan names no recipe, or names one the
+  doc does not have. A line `Enforced from plan: NNN` in the recipes doc leaves older plans unchecked.
+- The UI guard (`scripts/lib/ui-guard.mjs`, a PreToolUse hook on Edit / Write / MultiEdit, builders included) refuses
+  what a write adds to a template or component stylesheet when it uses an engine class the global stylesheet does not
+  define, defines an engine class locally, adds a raw colour, or breaks a project rule of `reuse.uiGuardRules` (JSON:
+  `{ rules: [{ id, file, match, unless, fix }] }`); the first UI edit of a session gets a reminder to read the recipe and
+  the look. Lines already in the file never block.
 
 ## What enforces it
 
@@ -73,6 +107,22 @@ least one definition with that prefix. A token definition line, a `tokenFiles` f
 | `style-raw-blur` | a `blur(<length>)` in `filter` or `backdrop-filter` | use a blur token |
 | `style-raw-spacing` | a px, rem or em length in `margin`, `padding` or `gap` | use a spacing token |
 | `style-duplicate-block` | an added block of 2+ declarations that has the same properties and values as a block in another component stylesheet or as an engine class; the message names `<file>:<line>` | reuse that class, or move the block to the engine stylesheet |
+| `style-local-control` | a new class that re-styles a shared control: its name holds a word of a family's `matches:` line, or its block gives an `input`, `select`, `field`, `dropdown`, `container` or `wrapper` selector its own border, padding and background | use the component and engine classes the message names |
+
+A container holding an input, and a dropdown container, are the same thing everywhere unless there is a specific cause.
+A variant of a family is the builder's own call (rung 3). A control family's registry entry says what the check reads:
+
+```markdown
+### form-field — Form field
+
+- selector: app-form-field
+- matches: input, select, field
+- classes: .c-input
+- local: .search-input
+```
+
+`local:` (or a top line `Allowed local classes: .a, .b`) lists the local classes that have a cause to differ. Old classes
+are counted as `style-local-control` and never block.
 
 The ratchet counts the same debt over the whole tree, so old debt never blocks and new debt does: `style-raw.<kind>`
 (for example `style-raw.color`), `style-duplicate-block`, and `style-duplicate-class` (a class name defined in more than
@@ -85,7 +135,20 @@ the registry as a draft — one `### <id> — <title>` per shared component foun
 `DRAFT — written by the kit's scan on <date>; review every family, then delete this line` — and a first debt baseline from
 the project's current counts, so old debt is counted, never blocking. Review the draft: fill each `when:`, merge or delete
 families, then delete the DRAFT line. The baseline only goes down: after a branch removes debt, run
-`node scripts/debt-baseline.mjs --lower`. A project that already has a registry is left byte-identical.
+`node scripts/debt-baseline.mjs --lower`. A registry that has a family is never touched.
+
+## The sync switches the checks on
+
+When a project has shared components (under a `shared/` folder) and tokens or `.c-*` classes, but `reuse.*`,
+`styleqa.tokenPrefixes` or `styleqa.tokenFiles` settings are empty, `sync --apply` fills the empty ones from what it finds,
+prints `NOTE reuse: settings filled — <keys>`, and records today's drift in the baseline, so only new drift blocks.
+A project that has the settings is left as it is.
+
+## The Human's design corrections
+
+`node scripts/decision-log.mjs note --design --family <id> --text "<words>"` keeps a correction ("same as X"), also
+one on a listed decision tagged `[design:<family-id>]` (`design.jsonl`, with the other remarks). The second one for a family
+proposes a default and a `when:` line; neither is written without the Human's `default yes design-<family>`.
 
 **Angular examples.** A new piece is a `*.component.ts`, a pipe or a service, a class in a component `.scss`, a `.c-*`
 engine class or a token in `src/styles.scss`. Shared code lives in `src/app/shared/` (UI) and `src/app/core/` (logic),

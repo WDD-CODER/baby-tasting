@@ -8,25 +8,28 @@
  *   node scripts/worktree-clean.mjs add <name> --branch <b> [--from <ref>] | --detach <ref>
  *       makes <repo>-<name> beside the project; <name> starts with review-, fix- or scratch-. Prints WORKTREE_ADD: <path>.
  *
- * Kit-made: <repo>-orch-<run>-<NNN> (builders), <repo>-orch-merge-<run>, <repo>-orch-review-<run>-<NNN>, and
+ * Kit-made: <repo>-orch-<run>-<NNN> (builders), <repo>-orch-merge-<run>, <repo>-orch-test-<run>-<NNN|final>, and
  * <repo>-review-*, -fix-*, -scratch-*, -kit-*, -sync-*, plus <root>/.claude/worktrees/*. Never the main folder, a
  * permanent slot (<repo>-wt-N) or any other sibling (the Human's own folders).
  * Removed only when: git lists it, it is not locked, it has no uncommitted file (server logs .claude/*.log aside),
  * its run is not live, no hand-off names it, it is not on park/…, and its work is safe elsewhere:
  *   a branch merged into origin/<main> or (a builder) origin/<run branch>, or whose upstream is gone (squash merge);
- *   (a merge folder stays until its run branch is merged: the run's grade and lessons still work in it — unless its
+ *   (a merge folder stays until its run branch is merged: the run's report and card answers still go there — unless its
  *   commit is on an origin branch other than its own run branch, as when a run was fast-forwarded onto a later one);
  *   a detached folder: its commit is on an origin branch.
  * A sweep also keeps a non-orchestrator folder made in the last two hours (an agent may still use it).
  * A merge folder git no longer lists (git dropped the worktree, the files stayed) is deleted when its run is not live,
  * no hand-off names it, and its run branch is merged into origin/<main> or its local tip is on an origin branch.
+
+ * A builder folder git no longer lists goes the same way when its plan is merged on the run branch and no tracked file of it
+ * differs from the merged plan branch. A link (junction, symlink) inside a folder is removed as a link, never followed.
  * Any other kit-named folder git does not list is only reported. The sweep ends with one `free disk: N GB` line.
  * Removal: `git worktree remove` without --force, 3 tries; then (Windows "Directory not empty", a held file) a
  * recursive delete with retries, renamed aside when even that fails. The local branch is always kept. Each folder
  * gives one line `<path>: removed — <why>` or `<path>: kept — <why>`; the exit code is 0 whatever was kept.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync, statfsSync, unlinkSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, lstatSync, statfsSync, unlinkSync, rmdirSync } from 'node:fs'
 import { resolve, dirname, join, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { removeFolder } from './lib/orch-folders.mjs'
@@ -68,6 +71,26 @@ export function liveRuns(root, now = Date.now()) {
   return out
 }
 
+// A plan the run has not finished with: its folder (packages, install markers, the builder's work) is reused by the
+// next launch, so a sweep between launches never removes it.
+const WAITING_STATES = new Set(['parked', 'env-paused', 'asking', 'held', 'paused', 'building', 'gating'])
+/**
+ * Why plan `nnn`'s builder folder must stay for run `run`, or null: the run is not finished (status.json phase is not
+ * `finished`, its run branch is not merged into origin/<main>) and the plan waits in it (parked, env-paused, asking…).
+ */
+export function parkedInUnfinishedRun(root, run, nnn) {
+  if (!run || !nnn) return null
+  const s = readJson(join(root, '.claude', 'orchestrator-runs', run, 'status.json'))
+  if (!s || s.phase === 'finished') return null
+  // A run left untouched for a week is abandoned: its folders go by the usual rules.
+  if (Date.now() - Date.parse(s.updatedAt ?? 0) > 7 * 24 * 3600_000) return null
+  const p =s.plans?.[nnn] ?? s.plans?.[String(Number(nnn))]
+  if (!p || !WAITING_STATES.has(p.state)) return null
+  const branch = `origin/${RUN_PREFIX}${run}`
+  if (refOk(root, branch) && refOk(root, `origin/${MAIN}`) && ancestor(root, branch, `origin/${MAIN}`)) return null
+  return `plan ${nnn} is ${p.state} in run ${run}, which is not finished: a relaunch reuses this folder and its packages`
+}
+
 /** Every hand-off file's text (.claude/sessions/orch-<run>/handoff-<NNN>.md): a folder it names is never removed. */
 export function handoffTexts(root) {
   const dir = join(root, '.claude', 'sessions')
@@ -81,6 +104,19 @@ export function handoffTexts(root) {
     } catch { /* unreadable: nothing named */ }
   }
   return out
+}
+
+const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/**
+ * True when a hand-off text names the folder: its full path, or its name as a whole path segment (between slashes,
+ * spaces, quotes or line ends). A substring is not enough: a folder named `cc` matched a hand-off that only named a temp
+ * folder `kit-step-Y4wfcc` (the kit's release run, 2026-12-22).
+ */
+export function namesFolder(text, path, name) {
+  const t = String(text)
+  if (path && t.includes(path)) return true
+  if (!name) return false
+  return new RegExp(`(?:^|[\\s/\`'"(])${escRe(name)}(?=$|[\\s/\`'".,:;)])`, 'm').test(t)
 }
 
 /** git worktree list, parsed: [{ path, branch, detached, locked, head }]. */
@@ -100,7 +136,7 @@ export function listWorktrees(root) {
 
 /**
  * What kind of kit folder `path` is, or null (not the kit's: never touched).
- * { kind: 'builder'|'merge'|'orch-review'|<agent kind>|'claude', run? }
+ * { kind: 'builder'|'merge'|'orch-test'|'orch-review'|<agent kind>|'claude', run? }
  */
 export function kitKind(path, { root, repo }) {
   const p = norm(path)
@@ -115,17 +151,35 @@ export function kitKind(path, { root, repo }) {
   const rest = name.slice(repo.length + 1).replace(/-stale-\d+$/, '')
   let m
   if ((m = /^orch-merge-(.+)$/.exec(rest))) return { kind: 'merge', run: m[1] }
-  if ((m = /^orch-review-(.+)-(\d{1,4})$/.exec(rest))) return { kind: 'orch-review', run: m[1] }
-  if ((m = /^orch-(.+)-(\d{1,4})$/.exec(rest))) return { kind: 'builder', run: m[1] }
+  // orch-review: the folders of kits before the tester
+  if ((m = /^orch-(review|test)-(.+)-(\d{3,4}|final)-(\d{1,2})$/.exec(rest))) return { kind: `orch-${m[1]}`, run: m[2] }
+  if ((m = /^orch-(review|test)-(.+)-(\d{1,4}|final)$/.exec(rest))) return { kind: `orch-${m[1]}`, run: m[2] }
+  if ((m = /^orch-(.+)-(\d{1,4})$/.exec(rest))) return { kind: 'builder', run: m[1], nnn: m[2] }
   const agent = AGENT_KINDS.find((k) => rest.startsWith(`${k}-`))
   return agent ? { kind: agent } : null
 }
 
 // Uncommitted files, server logs under .claude/ aside (runtime noise, not work): [] when clean, null when unreadable.
 function changes(path) {
-  const r = gitIn(path, 'status', '--porcelain')
+  const r = gitIn(path, 'status', '--porcelain', '--untracked-files=all')
   if (r.status !== 0) return null
-  return r.out.split(/\r?\n/).filter((l) => l.trim() && !/^\?\? \.claude\/[^/]+\.log$/.test(l.trim()))
+  return workChanges(r.out)
+}
+
+/**
+ * Untracked scratch a session or a run leaves in a folder: server logs under .claude/, probe specs (e2e/tmp/),
+ * screenshots, test and build output. Not work: a folder holding only these is clean. A changed or added tracked file,
+ * or any other untracked file, still counts.
+ */
+export const SCRATCH_PATHS = ['e2e/tmp/', 'e2e/screens/', 'e2e/.results/', 'screens/', 'test-results/', 'playwright-report/', 'dist/', 'node_modules/']
+/** The `git status --porcelain` lines that are work (scratch left out), trimmed. */
+export function workChanges(porcelain) {
+  return String(porcelain ?? '').split(/\r?\n/).filter((l) => {
+    if (!l.trim()) return false
+    if (!l.startsWith('?? ')) return true
+    const p = l.slice(3).replace(/^"|"$/g, '')
+    return !/^\.claude\/[^/]+\.log$/.test(p) && !SCRATCH_PATHS.some((s) => p === s || p.startsWith(s))
+  })
 }
 
 const refOk = (root, ref) => gitIn(root, 'rev-parse', '--verify', '--quiet', ref).status === 0
@@ -138,14 +192,16 @@ const originHolding = (root, commit, except = '') => gitIn(root, 'for-each-ref',
 export function judge(wt, kind, { root, live, handoffs, now = Date.now(), youngMs = YOUNG_MS }) {
   const name = basename(wt.path)
   if (kind.run && live.has(kind.run)) return { keep: `run ${kind.run} is live` }
-  if (handoffs.some((t) => t.includes(wt.path) || t.includes(name))) return { keep: 'a parked plan\'s hand-off names it' }
+  if (handoffs.some((t) => namesFolder(t, wt.path, name))) return { keep: 'a parked plan\'s hand-off names it' }
+  const parked = kind.kind === 'builder' ? parkedInUnfinishedRun(root, kind.run, kind.nnn) : null
+  if (parked) return { keep: parked }
   if (wt.locked) return { keep: 'git has it locked (git worktree unlock it first)' }
   if (!existsSync(wt.path)) return { keep: 'the folder is gone; git worktree prune clears the record' }
   if (wt.branch?.startsWith('park/')) return { keep: `it is on ${wt.branch}` }
   const ch = changes(wt.path)
   if (ch === null) return { keep: 'git cannot read its status' }
   if (ch.length) return { keep: 'it has uncommitted files' }
-  if (youngMs > 0 && !['builder', 'merge', 'orch-review'].includes(kind.kind)) {
+  if (youngMs > 0 && !['builder', 'merge', 'orch-test', 'orch-review'].includes(kind.kind)) {
     let born = 0
     try {
       const st = statSync(wt.path)
@@ -163,21 +219,53 @@ export function judge(wt, kind, { root, live, handoffs, now = Date.now(), youngM
     .find((ref) => refOk(root, ref) && ancestor(root, b, ref))
   if (into) return { why: `${wt.branch} is merged into ${into} (branch kept)` }
   if (gitIn(root, 'for-each-ref', '--format=%(upstream:track)', b).out === '[gone]') return { why: `${wt.branch} was merged and its remote branch deleted (branch kept)` }
-  // A merge folder stays until its run branch is merged: grade, lessons, finish and clean still work in it. When its
+  // A merge folder stays until its run branch is merged: the report, card answers and clean still work in it. When its
   // commit is on another origin branch (a run fast-forwarded onto a later run branch), that run carries the work on.
   if (kind.kind === 'merge') {
     const on = originHolding(root, wt.head || b, `origin/${wt.branch}`)
     if (on) return { why: `its commit is on ${on} (branch kept)` }
   }
-  if (kind.kind === 'merge') return { keep: `${wt.branch} is not merged into origin/${MAIN} (the run's grade and lessons still use this folder)` }
+  if (kind.kind === 'merge') return { keep: `${wt.branch} is not merged into origin/${MAIN} (the run's report and card answers still use this folder)` }
+  // A parked plan's builder folder its run kept for a relaunch (plan-park.mjs): clean, and its commit is on origin.
+  if (kind.kind === 'builder') {
+    const on = originHolding(root, wt.head || b)
+    if (on) return { why: `its commit is on ${on}; run ${kind.run} no longer needs the folder (branch kept)` }
+  }
   return { keep: `${wt.branch} is not merged` }
+}
+
+/**
+ * Removes every link (symlink or Windows junction) inside `folder` as a link, never following it: a junction's target
+ * (a shared node_modules, another checkout) keeps its files. Returns the number of links removed.
+ */
+export function unlinkLinks(folder) {
+  let n = 0
+  const walk = (dir) => {
+    for (const name of readdirSafe(dir)) {
+      const p = join(dir, name)
+      let st
+      try { st = lstatSync(p) } catch { continue }
+      if (st.isSymbolicLink()) {
+        try { unlinkSync(p) } catch { try { rmdirSync(p) } catch { continue } }
+        n++
+      } else if (st.isDirectory()) walk(p)
+    }
+  }
+  walk(folder)
+  return n
+}
+
+// removeFolder after every link inside the folder was taken out as a link.
+const removeFolderSafely = (folder) => {
+  unlinkLinks(folder)
+  return removeFolder(folder)
 }
 
 /**
  * Removes one worktree folder the rules allowed: `git worktree remove` without --force (3 tries), then a recursive
  * delete with retries (renamed aside when that fails too). Returns { ok, note }.
  */
-export function removeWorktree(root, path, { tries = 3, waitMs = 1000, git = gitIn, rmFolder = removeFolder } = {}) {
+export function removeWorktree(root, path, { tries = 3, waitMs = 1000, git = gitIn, rmFolder = removeFolderSafely } = {}) {
   for (const f of readdirSafe(join(path, '.claude'))) if (/\.log$/.test(f)) {
     try { unlinkSync(join(path, '.claude', f)) } catch { /* held by a server: the delete below retries */ }
   }
@@ -211,9 +299,10 @@ const UNLISTED = 'git does not list it as a worktree'
  * origin/<main> or have its local tip on an origin branch. Returns { keep } or { why }.
  */
 export function judgeUnlisted(path, kind, { root, live, handoffs }) {
+  if (kind.kind === 'builder') return judgeUnlistedBuilder(path, kind, { root, live, handoffs })
   if (kind.kind !== 'merge') return { keep: `${UNLISTED}, so its content cannot be checked` }
   if (live.has(kind.run)) return { keep: `run ${kind.run} is live` }
-  if (handoffs.some((t) => t.includes(path) || t.includes(basename(path)))) return { keep: 'a parked plan\'s hand-off names it' }
+  if (handoffs.some((t) => namesFolder(t, path, basename(path)))) return { keep: 'a parked plan\'s hand-off names it' }
   const branch = `${RUN_PREFIX}${kind.run}`
   const local = `refs/heads/${branch}`
   const tip = refOk(root, local) ? local : refOk(root, `origin/${branch}`) ? `origin/${branch}` : null
@@ -222,6 +311,42 @@ export function judgeUnlisted(path, kind, { root, live, handoffs }) {
   const on = tip === local ? originHolding(root, local) : ''
   if (on) return { why: `git no longer lists it; run branch ${branch} is on ${on}` }
   return { keep: `${UNLISTED} and run branch ${branch} is not merged into origin/${MAIN}` }
+}
+
+/**
+ * A builder folder (<repo>-orch-<run>-<NNN>) git no longer lists (its plan merged, git dropped the worktree, the files
+ * stayed). It goes when its run is not live, no hand-off names it, its plan is merged on the run branch (the anchored
+ * subject `Merge <branch> into <run branch> (plan NNN)`) and no tracked file of it differs from the merged plan branch
+ * (untracked files and scratch do not count). Returns { keep } or { why }.
+ */
+export function judgeUnlistedBuilder(path, kind, { root, live, handoffs }) {
+  const name = basename(path)
+  const nnn = /-(\d{1,4})(?:-stale-\d+)?$/.exec(name)?.[1]
+  if (!nnn) return { keep: `${UNLISTED}, so its content cannot be checked` }
+  if (live.has(kind.run)) return { keep: `run ${kind.run} is live` }
+  if (handoffs.some((t) => namesFolder(t, path, name))) return { keep: 'a parked plan\'s hand-off names it' }
+  const branch = `${RUN_PREFIX}${kind.run}`
+  const tip = [`refs/heads/${branch}`, `origin/${branch}`].find((r) => refOk(root, r))
+  if (!tip) return { keep: `${UNLISTED} and run branch ${branch} is gone, so its work cannot be checked` }
+  const subject = new RegExp(`^Merge \\S+ into ${esc(branch)} \\(plan 0*${Number(nnn)}\\)$`)
+  const merge = gitIn(root, 'log', '--first-parent', '--format=%H %P|%s', tip).out.split('\n')
+    .map((l) => { const [head, subj] = l.split('|'); return { parents: head.split(' ').slice(1), subj } })
+    .find((e) => subject.test(e.subj ?? '') && e.parents.length === 2)
+  if (!merge) return { keep: `${UNLISTED} and plan ${nnn} is not merged on ${branch}` }
+  // Tracked files that differ from the merged plan branch: a throw-away index holds that commit, the folder is the work tree.
+  const tmpIndex = join(dirname(root), `.wt-clean-index-${process.pid}`)
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: tmpIndex, GIT_WORK_TREE: path }
+    const run = (...a) => spawnSync('git', a, { cwd: root, env, encoding: 'utf8', windowsHide: true })
+    if (run('read-tree', merge.parents[1]).status !== 0) return { keep: `${UNLISTED} and the merged plan branch cannot be read` }
+    const d = run('diff', '--name-only')
+    if (d.status !== 0) return { keep: `${UNLISTED} and its tracked files cannot be compared` }
+    const changed = String(d.stdout).split('\n').filter(Boolean)
+    if (changed.length) return { keep: `${UNLISTED} and ${changed.length} tracked file(s) differ from the merged plan (${changed.slice(0, 2).join(', ')})` }
+  } finally {
+    try { unlinkSync(tmpIndex) } catch { /* not made */ }
+  }
+  return { why: `git no longer lists it; plan ${nnn} is merged on run branch ${branch}` }
 }
 
 /**
@@ -273,14 +398,14 @@ export function sweep({ root = ROOT, now = Date.now(), youngMs = YOUNG_MS, dryRu
     try { if (!statSync(path).isDirectory()) continue } catch { continue }
     if (/-stale-\d+$/.test(name)) {
       if (dryRun) { lines.push(`${path}: would remove — an earlier removal moved it aside`); continue }
-      const r = removeFolder(path)
+      const r = removeFolderSafely(path)
       lines.push(r.ok ? `${path}: removed — an earlier removal moved it aside` : `${path}: kept — still held (${r.error})`)
       continue
     }
     const j = judgeUnlisted(path, kind, { root, live, handoffs })
     if (j.keep) { lines.push(`${path}: kept — ${j.keep}`); continue }
     if (dryRun) { lines.push(`${path}: would remove — ${j.why}`); continue }
-    const r = removeFolder(path)
+    const r = removeFolderSafely(path)
     if (r.ok) lines.push(`${path}: removed — ${j.why}`)
     else if (r.aside) lines.push(`${path}: removed — ${j.why} (a running program holds it: moved aside to ${norm(r.aside)}, deleted by a later sweep)`)
     else lines.push(`${path}: kept — could not remove: ${r.error}`)

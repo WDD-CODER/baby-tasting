@@ -120,7 +120,8 @@ const inventory = [...files].filter((f) => !excluded.some((re) => re.test(f))).s
 const classified = new Set(entries.map((e) => e.path))
 const unclassified = inventory.filter((f) => !classified.has(f))
 if (argv.includes('--list')) {
-  for (const f of unclassified) console.log(f)
+  // Wait for the write: exiting at once cut the list short on a full pipe, and the sync that reads it missed files.
+  await new Promise((done) => process.stdout.write(unclassified.map((f) => `${f}\n`).join(''), done))
   process.exit(0)
 }
 

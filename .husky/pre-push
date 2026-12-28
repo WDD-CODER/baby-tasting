@@ -21,8 +21,12 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   fi
 
   BAD=""
-  for f in $(git diff --name-only "$base" "$local_sha"); do
+  for f in $(git diff --name-only --no-renames "$base" "$local_sha"); do
     if printf '%s\n' "$f" | grep -Eq '^(plans)/[^/]+\.plan\.md$'; then
+      continue
+    fi
+    # A plan's mockups are saved with the plan.
+    if printf '%s\n' "$f" | grep -Eq '^plans/mockups/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.(html|css)$'; then
       continue
     fi
     # Closed plans: plan-close.mjs files them under plans/<range>/ (e.g. plans/300-400/).
@@ -41,7 +45,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   done
 
   if [ -n "$BAD" ]; then
-    echo "PRE_PUSH: refusing push to main - files outside plans/[design/|<range>/]<name>.plan.md, .claude/todo.md and .claude/todo-archive/:$BAD"
+    echo "PRE_PUSH: refusing push to main - files outside plans/[design/|<range>/]<name>.plan.md, plans/mockups/, .claude/todo.md and .claude/todo-archive/:$BAD"
     echo "Code changes go through a branch and PR (see AGENTS.md's Planner-Worker workflow)."
     echo "Human-only override: git push --no-verify"
     exit 1

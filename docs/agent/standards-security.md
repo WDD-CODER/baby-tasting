@@ -16,9 +16,17 @@ paths:
 
 ## Auth & Logging Rules
 
-* Run the project's auth-and-logging skill (if the stack pack ships one) when touching auth, routes, persistence, or HTTP.
+* Run the project's auth-and-logging skill (if the stack pack ships one) when touching auth, routes, persistence, or HTTP; its audit checklist passes before the commit.
 * Use one structured logger for all auth/HTTP/CRUD/errors — `{ event, message, context? }`. Never log passwords, tokens, PII (names, emails). Use the user id only.
 * HTTPS in prod, no secrets in source, validate input, no stack traces to the client in prod.
+
+---
+
+## A security audit on request
+
+Agree the scope (all, auth, API routes, frontend guards), read its files against this standard and see what the automated checks
+already flag (the pre-commit secret scan, the CI security workflow). Report Critical / High / Medium / Low; fix nothing unless the
+Human asks. A Critical finding stops the merge until it is fixed or the Human defers it in words; Medium and Low go to a plan or todo.
 
 ---
 

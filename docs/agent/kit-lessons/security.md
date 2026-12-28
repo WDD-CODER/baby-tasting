@@ -1,4 +1,4 @@
 # Kit lessons — security
-Lessons true for every project, kept by the kit (node tools/kit-lessons.mjs); read by the security role before the project's own. At most 2,000 characters of live lines.
+Lessons true for every project, kept by the kit (node tools/kit-lessons.mjs); read by the security role. At most 1,600 characters of always-read lines (scope -); a scoped line is read only by plans whose files it meets.
 
 ## Retired

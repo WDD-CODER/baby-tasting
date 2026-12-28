@@ -18,6 +18,8 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 /** POSIX-ERE body matching an open plan path, for grep -E / bash [[ =~ ]]. */
 export const OPEN_PLAN_SHELL_RE = `^(${OPEN_PLAN_DIRS.map(escapeRe).join('|')})/[^/]+\\.plan\\.md$`
 export const OPEN_PLAN_RE = new RegExp(OPEN_PLAN_SHELL_RE)
+/** A plan's mockups, saved on the main branch with the plan: plans/mockups/<NNN>/<name>.html (or a .css they share). */
+export const MOCKUP_RE = /^plans\/mockups\/[\w-]+\/[\w-]+\.(?:html|css)$/
 
 const toPosix = (rel) => String(rel).replace(/\\/g, '/').replace(/^\.\//, '')
 
