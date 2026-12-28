@@ -22,7 +22,7 @@
  *                <main folder>`); `SKIP git longpaths: not Windows` elsewhere (ORCH_PLATFORM replaces the platform, tests only)
  *   remote       origin/<main branch> is known (a fetch has run)
  *   main folder  on the main branch with no uncommitted tracked file (a run never writes it; plans are committed first)
- *   settings     the /orchestrate command, run-plans.mjs, the builder and reviewer agents and the state script are installed
+ *   settings     the /orchestrate command, run-plans.mjs, the builder and tester agents and the state script are installed
  *   run          --run <name>: no run of that name is live (status.json phase running, updated in the last 2 hours);
  *                with --plans, no live run holds one of these plans or a plan whose scope overlaps one of them
  *   plan guards  each --plans plan's prescribed code (fenced blocks and inline code) run through the project's commit
@@ -34,6 +34,7 @@
  *   leftovers    a --plans plan's feat/NNN-* branch the run branch (else main) does not contain, any park/* branch, and
  *                an occupied slot or builder folder of an earlier run: a WARN `leftover: …` line each
  * --plan-checks runs only the plan checks (with --plans). The JSON line carries parkPlans { NNN: reason } and warnings.
+ * --no-start (a dry run) starts no server: one that does not answer is a WARN saying the run would start it.
  * --env-only runs disk, database, packages, the gate warning, the probes and git longpaths only (the retry check after an environment failure; pass --run too so
  * the merge folder's packages are checked).
  *   probe        --probe "<command>" (repeatable): the precondition of a gate command that ended env-fail, derived from
@@ -57,8 +58,8 @@
 import { existsSync, readFileSync, readdirSync, statfsSync } from 'fs'
 import { spawnSync } from 'child_process'
 import { resolve, dirname, join, isAbsolute } from 'path'
-import { fileURLToPath, pathToFileURL } from 'url'
-import { planGuardHits, guardParkReason } from './lib/plan-guard-scan.mjs'
+import { fileURLToPath } from 'url'
+import { commitGuards, planGuardHits, guardParkReason } from './lib/plan-guard-scan.mjs'
 import net from 'net'
 import { freeGb, runNameProblem, serverProblem, loginProblem, crossOriginProblem, watchModeProblem } from './lib/orch-run.mjs'
 import { findOpenPlan } from './lib/plan-paths.mjs'
@@ -85,6 +86,8 @@ const flag = (name) => {
   return i >= 0 ? argv[i + 1] : null
 }
 const envOnly = argv.includes('--env-only')
+// --no-start (run-plans.mjs --dry-run): a server that does not answer is a WARN that the run would start it; nothing starts.
+const noStart = argv.includes('--no-start')
 const run = flag('--run')
 // --db remote: the run asked for the remote database (/orchestrate … remote); never stored, the default is local.
 const DB = flag('--db') === 'remote' ? 'remote' : 'local'
@@ -228,6 +231,7 @@ async function devServer() {
   const port = devPort()
   const url = port ? `http://localhost:${port}/` : null
   if (url && !serverProblem(url, await ask(url))) return ok('dev server')
+  if (noStart) return warn('dev server', `nothing answers on ${url ?? 'its port'} — the run starts it (not started: dry run)`)
   const s = serveMain('fe')
   if (s.ok) return ok('dev server')
   bad('dev server', `${url ? `nothing answered on ${url}; ` : ''}${s.why}`)
@@ -274,6 +278,7 @@ async function backend() {
     if (DB === 'remote') return warn('backend', `a backend already answers on port ${port} and was kept as it is: the run uses the database it was started on, which may be the local one. For the remote database, stop it and relaunch`)
     return ok('backend')
   }
+  if (noStart) return warn('backend', `nothing answers on port ${port ?? '?'} — the run starts the main folder's backend for plan ${needing.join(', ')} (not started: dry run)`)
   const s = serveMain('be')
   if (s.ok) return ok('backend')
   bad('backend', `plan ${needing.join(', ')} has an [auto:main] item and needs the main folder's backend (${DB} database); ${s.why}`)
@@ -312,7 +317,7 @@ function mainFolder() {
 
 function settings() {
   const need = ['.claude/commands/orchestrate.md', 'scripts/run-plans.mjs', 'scripts/orch-state.mjs', 'scripts/plan-order.mjs',
-    '.claude/agents/orch-builder.md', '.claude/agents/plan-reviewer.md']
+    '.claude/agents/orch-builder.md', '.claude/agents/run-tester.md']
   const missing = need.filter((f) => !existsSync(join(root, f)))
   if (missing.length) return bad('settings', `not installed: ${missing.join(', ')} — run the kit sync`)
   ok('settings')
@@ -337,24 +342,12 @@ const park = (nnn, why) => {
   results.push({ name: `plan ${nnn}`, status: 'PARK', why })
 }
 
-// The project's commit guards (scripts/pre-commit-*.mjs that export scanGuardText), run over the code each plan
-// prescribes: a plan that asks for a line a guard refuses is parked with the guard's rule and line.
-async function commitGuards() {
-  const dir = join(root, 'scripts')
-  const names = existsSync(dir) ? readdirSync(dir).filter((f) => /^pre-commit-[\w-]+\.mjs$/.test(f)).sort() : []
-  const guards = []
-  for (const name of names) {
-    try {
-      const mod = await import(pathToFileURL(join(dir, name)).href)
-      if (typeof mod.scanGuardText === 'function') guards.push({ name, scan: mod.scanGuardText })
-    } catch { /* a guard that cannot be loaded is the commit hook's business */ }
-  }
-  return guards
-}
+// The project's commit guards, run over the code each plan prescribes: a plan that asks for a line a guard refuses is
+// parked with the guard's rule and line.
 async function planGuards() {
   const plans = planNumbers()
   if (!plans.length) return
-  const guards = await commitGuards()
+  const guards = (await commitGuards(join(root, 'scripts'))).map(({ name, mod }) => ({ name, scan: mod.scanGuardText }))
   if (!guards.length) return skip('plan guards', 'no commit guard exports scanGuardText')
   let parked = 0
   for (const nnn of plans) {

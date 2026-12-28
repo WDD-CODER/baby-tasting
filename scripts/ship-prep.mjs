@@ -6,16 +6,18 @@
  *   node scripts/ship-prep.mjs [--mode auto|regular] [--json]
  *   node scripts/ship-prep.mjs --gate [--lane FAST|ULTRA-TRIVIAL|REGULAR]
  *   node scripts/ship-prep.mjs --check-baseline [--json]
+ *   node scripts/ship-prep.mjs --score [--review-min <m>] [--transcript <session .jsonl>] [--base <ref>]
  *
  * Exit: 0 for the lane and the baseline (advisory — the calling command decides on the printed lane / status);
  * --gate exits 1 on the first failing command (a hard stop) and 0 when every command passed.
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'fs'
 import { execFileSync, spawnSync } from 'child_process'
 import { resolve, dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { isSlot, listSlots, scopedPlanPath } from './lib/slot.mjs'
 import { isOpenPlanPath } from './lib/plan-paths.mjs'
+import { holdHeavyLockSync } from './lib/heavy-lock.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -38,7 +40,7 @@ function sensitiveTests() {
 }
 const SENSITIVE_TESTS = sensitiveTests()
 const isSensitive = (f) => SENSITIVE_TESTS.some((re) => re.test(f))
-// Exported: scripts/run-plans.mjs reviews a sensitive diff as gate with this same check.
+// Exported: scripts/run-plans.mjs has a plan with a sensitive diff tested before its merge, by this same check.
 export { isSensitive }
 // Build and CI files take the REGULAR lane whatever security.sensitivePaths says: a project regex replaces the default
 // list above, and one that left these out once sent a 22-file package-manager move down the FAST lane.
@@ -72,6 +74,7 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2))
 const asJson = Boolean(args.json)
 const checkBaseline = Boolean(args['check-baseline'])
+const scoreMode = Boolean(args.score)
 const mode = args.mode === 'regular' ? 'regular' : 'auto'
 
 function git(cmdArgs) {
@@ -264,7 +267,13 @@ function spawnGateCommand(cmd, cwd = repoRoot) {
  * (its warnings are advisory); the first failure prints its last lines and `GATE: FAIL — <cmd>` and stops (exit 1).
  * `run` (tests) replaces spawnSync. Returns { exit, results: [{ command, status, exit, tail }] } — the gate receipt.
  */
-export function runShipGate({ commands, run = spawnGateCommand, log = console.log }) {
+export function runShipGate({ commands, run = spawnGateCommand, log = console.log, lock = run === spawnGateCommand }) {
+  // One heavy job on this PC at a time (lib/heavy-lock.mjs): the gate waits its turn behind another session's gate or CI.
+  const release = lock ? holdHeavyLockSync(`ship gate in ${process.cwd().split(/[\\/]/).pop()}`, { say: log }) : () => {}
+  try { return runShipCommands({ commands, run, log }) } finally { release() }
+}
+
+function runShipCommands({ commands, run, log }) {
   const results = []
   for (const command of commands) {
     const r = run(command)
@@ -281,6 +290,120 @@ export function runShipGate({ commands, run = spawnGateCommand, log = console.lo
   }
   log(`GATE: PASS — ${results.length} command(s)`)
   return { exit: 0, results }
+}
+
+/**
+ * After a passing gate: its passing commands, recorded under the tree the commit will have (HEAD, the tracked changes,
+ * the `extra` new files — the session manifest) in `<git common dir>/kit-gate-trees.json`, which local CI reads. A
+ * failing gate records nothing. Returns { tree, passed } or null.
+ */
+export async function recordShipGatePasses({ root = repoRoot, gate, extra = [] }) {
+  if (!gate || gate.exit !== 0) return null
+  const { worktreeCommitTree, recordTreePasses } = await import('./lib/plan-gate.mjs')
+  const { shipTreePassesPath } = await import('./lib/local-ci.mjs')
+  const tree = worktreeCommitTree(root, extra)
+  if (!tree) return null
+  const passed = gate.results.filter((r) => r.status === 'pass').map((r) => r.command)
+  if (!passed.length) return null
+  recordTreePasses(shipTreePassesPath(root), { tree, plan: 'the ship gate', passed })
+  return { tree, passed }
+}
+
+// ---- Phase 2 end: the job's minutes line (--score) — written by code, never by the model ---------------------------
+const GATE_SECONDS_PATH = join(repoRoot, '.claude', 'sessions', '.ship-gate-seconds')
+
+/** Token total of a session transcript (.jsonl, one JSON entry per line): input (cached input
+ * included) + output of every message, each message once — a message is written on one line per content block. '?' when
+ * unreadable. */
+export function transcriptTokens(path) {
+  try {
+    if (!path || path === true) return '?'
+    const messages = new Map()
+    for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue
+      let e
+      try { e = JSON.parse(line) } catch { continue }
+      const u = e?.message?.usage ?? e?.usage
+      if (!u || typeof u !== 'object') continue
+      const n = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].reduce((sum, k) => sum + (Number(u[k]) || 0), 0)
+      const id = e.message?.id ?? e.uuid ?? messages.size
+      if (n > 0) messages.set(id, Math.max(n, messages.get(id) ?? 0))
+    }
+    return messages.size ? [...messages.values()].reduce((a, b) => a + b, 0) : '?'
+  } catch {
+    return '?'
+  }
+}
+
+/** Unix seconds of the first commit on the branch (after `base`), or null. */
+export function firstBranchCommitSeconds(cwd, base) {
+  try {
+    const out = execFileSync('git', ['log', '--reverse', '--format=%ct', `${base}..HEAD`], { cwd, encoding: 'utf8' })
+    const first = out.split(/\r?\n/).find((l) => l.trim() !== '')
+    return first ? Number(first) : null
+  } catch {
+    return null
+  }
+}
+
+/** `- ship: minutes <wall> (first commit → ship) gate <s>s review <m>min tokens <n|?>` — same units as orch-run's scorecard. */
+export function shipScoreLine({ wallMinutes, gateSeconds, reviewMin, tokens }) {
+  return `- ship: minutes ${wallMinutes ?? '?'} (first commit → ship) gate ${gateSeconds ?? '?'}s review ${reviewMin ?? '?'}min tokens ${tokens ?? '?'}`
+}
+
+/** The plan file of branch feat|fix|chore/NNN-<slug>, or null (no plan: the line goes to the console only). */
+export function planFileForBranch(cwd, branch) {
+  const m = /^(?:feat|fix|chore)\/(\d+)-/.exec(branch || '')
+  if (!m) return null
+  const dir = join(cwd, 'plans')
+  if (!existsSync(dir)) return null
+  const hit = readdirSync(dir).find((f) => f.startsWith(`${m[1]}-`) && f.endsWith('.plan.md'))
+  return hit ? join(dir, hit) : null
+}
+
+/** Append `line` at the end of the `## Execution Notes` section (replacing an `- (empty)` placeholder). True when written. */
+export function appendExecutionNote(planPath, line) {
+  const lines = readFileSync(planPath, 'utf8').split('\n')
+  const at = lines.findIndex((l) => /^##\s+Execution Notes\s*$/.test(l.replace(/\r$/, '')))
+  if (at < 0) return false
+  let end = lines.findIndex((l, i) => i > at && /^##\s/.test(l))
+  if (end < 0) end = lines.length
+  let last = end - 1
+  while (last > at && lines[last].trim() === '') last--
+  if (lines[last].trim() === '- (empty)') lines.splice(last, 1, line)
+  else lines.splice(last + 1, 0, line)
+  writeFileSync(planPath, lines.join('\n'))
+  return true
+}
+
+/** The score line for the branch in `cwd`; `now` (ms) and the inputs are injectable for the tests. */
+export function shipScore({ cwd = repoRoot, base, now = Date.now(), gateSeconds = null, reviewMin = null, transcript = null, branch } = {}) {
+  const first = firstBranchCommitSeconds(cwd, base)
+  const wallMinutes = first === null ? null : Math.max(0, Math.round((now / 1000 - first) / 60))
+  const line = shipScoreLine({ wallMinutes, gateSeconds, reviewMin, tokens: transcriptTokens(transcript) })
+  return { line, planPath: planFileForBranch(cwd, branch) }
+}
+
+/**
+ * A solo /ship's record for the kit brain (`--record solo`): wall minutes from the first branch commit, gate
+ * seconds, review minutes, tokens only when a transcript was read (else null — never 0), the kit version. Pure but git.
+ */
+export function soloRecord({ cwd = repoRoot, base, now = Date.now(), gateSeconds = null, reviewMin = null, transcript = null, branch, lane = 'regular', kitVersion = null } = {}) {
+  const first = firstBranchCommitSeconds(cwd, base)
+  const tokens = transcriptTokens(transcript)
+  const review = Number(reviewMin)
+  let version = kitVersion
+  if (!version) {
+    try { version = String(JSON.parse(readFileSync(join(cwd, '.kit', 'install.json'), 'utf8')).kit?.version ?? 'unknown') } catch { version = 'unknown' }
+  }
+  return {
+    kind: 'solo', lane: String(lane).toLowerCase() === 'fast' ? 'fast' : 'regular', plan: /^(?:feat|fix|chore)\/(\d+)-/.exec(branch || '')?.[1] ?? null, branch: branch || null,
+    wallMinutes: first === null ? null : Math.max(0, Math.round((now / 1000 - first) / 60)),
+    gateSeconds: Number.isFinite(gateSeconds) ? gateSeconds : null,
+    reviewMinutes: reviewMin !== null && reviewMin !== '' && reviewMin !== true && Number.isFinite(review) ? review : null,
+    tokens: typeof tokens === 'number' ? tokens : null,
+    kitVersion: version,
+  }
 }
 
 function classify({ write = true } = {}) {
@@ -426,17 +549,60 @@ if (!isMain) {
   }
   const lane = given ?? (mode === 'regular' ? 'REGULAR' : classify({ write: false }).lane)
   console.log(`GATE: lane ${lane}`)
+  const gateStart = Date.now()
   const gate = runShipGate({ commands: shipGateCommands({ lane }) })
-  // The receipt for the single reviewer (review.ship = reviewer): what the checks printed, in this checkout's git
-  // folder, written atomically and bound to HEAD + the tree, so a stale or foreign receipt is never read as this one.
-  const { writeShipGateReceipt } = await import('./lib/plan-review.mjs')
   try {
-    const receiptPath = writeShipGateReceipt(repoRoot, { lane, at: new Date().toISOString(), results: gate.results })
-    console.log(`GATE_RECEIPT: ${receiptPath}`)
-  } catch (e) {
-    console.log(`GATE_RECEIPT: not written (${e.message})`)
-  }
+    mkdirSync(dirname(GATE_SECONDS_PATH), { recursive: true })
+    writeFileSync(GATE_SECONDS_PATH, String(Math.round((Date.now() - gateStart) / 1000)))
+  } catch { /* the score line says "?" */ }
+  // Local CI on the PR does not run these again when the pushed commit has exactly this tree.
+  let branchNow = ''
+  try { branchNow = execFileSync('git', ['branch', '--show-current'], { cwd: repoRoot, encoding: 'utf8' }).trim() } catch { /* detached */ }
+  let rec = null
+  try { rec = await recordShipGatePasses({ gate, extra: [...(getManifestFiles(branchNow) ?? [])] }) } catch { /* no record: local CI runs them */ }
+  if (rec) console.log(`GATE_TREE: ${rec.passed.length} passing command(s) recorded for tree ${rec.tree.slice(0, 12)} (local CI reuses them on that exact tree)`)
   process.exitCode = gate.exit
+} else if (args.record === 'solo') {
+  // The solo record goes to the kit brain like a run's facts (brain.mjs send --ship): queued when offline, never a stop.
+  let gateSeconds = null
+  try { gateSeconds = Number(readFileSync(GATE_SECONDS_PATH, 'utf8')) } catch { /* not measured */ }
+  const record = soloRecord({
+    base: typeof args.base === 'string' ? args.base : 'origin/main',
+    gateSeconds: Number.isFinite(gateSeconds) ? gateSeconds : null,
+    reviewMin: typeof args['review-min'] === 'string' ? args['review-min'] : null,
+    transcript: typeof args.transcript === 'string' ? args.transcript : null,
+    branch: currentBranch(),
+    lane: typeof args.lane === 'string' ? args.lane : 'regular',
+  })
+  console.log(`SOLO: ${JSON.stringify(record)}`)
+  const file = join(repoRoot, '.claude', 'sessions', 'solo-record.json')
+  let sent = 'BRAIN: not sent (scripts/brain.mjs is not installed)'
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(record))
+    const brainScript = join(repoRoot, 'scripts', 'brain.mjs')
+    if (existsSync(brainScript)) {
+      const r = spawnSync(process.execPath, [brainScript, 'send', '--ship', file], { cwd: repoRoot, encoding: 'utf8', timeout: 20000, windowsHide: true })
+      sent = (r.stdout ?? '').split(/\r?\n/).find((l) => l.startsWith('BRAIN:')) ?? `BRAIN: no answer (exit ${r.status})`
+    }
+  } catch (e) {
+    sent = `BRAIN: not sent (${String(e.message).split('\n')[0]})`
+  }
+  console.log(sent)
+} else if (scoreMode) {
+  let gateSeconds = null
+  try { gateSeconds = Number(readFileSync(GATE_SECONDS_PATH, 'utf8')) } catch { /* not measured */ }
+  const rm = args['review-min']
+  const { line, planPath } = shipScore({
+    base: typeof args.base === 'string' ? args.base : 'origin/main',
+    gateSeconds: Number.isFinite(gateSeconds) ? gateSeconds : null,
+    reviewMin: typeof rm === 'string' && rm !== '' ? rm : null,
+    transcript: args.transcript,
+    branch: currentBranch(),
+  })
+  console.log(line)
+  if (planPath && appendExecutionNote(planPath, line)) console.log(`SHIP_SCORE: appended to ${planPath.slice(repoRoot.length + 1).replace(/\\/g, '/')}`)
+  else console.log('SHIP_SCORE: no plan on this branch — console only')
 } else if (checkBaseline) {
   const report = checkBaselineReport()
   if (asJson) {

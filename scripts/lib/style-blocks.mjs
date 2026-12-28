@@ -23,7 +23,7 @@ export function parseBlocks(text, file = '') {
     if (item.kind === 'block') {
       open.length = Math.min(open.length, depth - 1)
       const skip = item.stack.some((p) => SKIP_AT.test(p))
-      const b = { selector: item.stack.join(' '), file, line: item.line, decls: [], skip }
+      const b = { selector: item.stack.join(' '), stack: [...item.stack], file, line: item.line, decls: [], skip }
       open[depth - 1] = b
       blocks.push(b)
     } else {
@@ -36,6 +36,17 @@ export function parseBlocks(text, file = '') {
   return blocks
     .filter((b) => !b.skip && b.decls.length)
     .map(({ skip, decls, ...b }) => ({ ...b, decls: [...decls].sort() }))
+}
+
+/** The full selectors of a block's nesting stack: `&` takes the parent's selector, at-rules are left out. */
+export function fullSelectors(stack) {
+  let out = ['']
+  for (const part of stack) {
+    if (/^@/.test(part)) continue
+    const kids = String(part).split(',').map((s) => s.trim()).filter(Boolean)
+    out = out.flatMap((parent) => kids.map((k) => (k.includes('&') ? k.replace(/&/g, parent) : `${parent} ${k}`.trim())))
+  }
+  return out.filter(Boolean)
 }
 
 /** The key of a block: its sorted declarations. Two blocks with one key have the same properties and values. */

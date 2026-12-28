@@ -5,17 +5,23 @@
  * after a Worker's branch merges. See plans/326-planner-worker-workflow.plan.md.
  * A slot a live orchestrator run holds (.claude/orchestrator-runs/<run>/status.json running, its slot path or plan
  * branch) is left alone whatever git says: the run gives it back itself (orch-state.mjs release, stop, finish).
- * A slot that serves a branch for the Human's validation (.worktree-validating, slot-serve.mjs --ref) is left alone.
+ * A slot that serves a branch for the Human's validation (.worktree-validating, slot-serve.mjs --ref) is left alone until
+ * that branch is merged into origin/main (its recorded commit is in it, or origin/<branch> is gone): then
+ * its servers stop and the marker goes.
  * Also removes the merge folder of a merged run (<repo>-orch-merge-<run>, a worktree on the run branch): when the run
  * is not live, the folder has no uncommitted file and its run branch is merged into origin/main (or its
- * upstream is gone after a squash merge). worktree-clean.mjs removeWorktree: `git worktree remove` without --force
+ * upstream is gone after a squash merge). A program's runs merge into the program's run branch long before
+ * main: a run branch that is inside another run branch on origin counts as finished too.
+ * worktree-clean.mjs removeWorktree: `git worktree remove` without --force
  * (3 tries), then a scripted delete (Windows "Directory not empty" on node_modules); the local branch is kept.
+ * A freed slot's build caches (cleanup.slotCaches) are deleted, and so are old temp leftovers (cleanup.tempPatterns,
+ * cleanup.tempMaxAgeHours) — lib/temp-sweep.mjs. The temp sweep is skipped at session start (--no-fetch alone).
  *
  * Usage:
  *   node scripts/free-merged-slots.mjs             # fetch first
  *   node scripts/free-merged-slots.mjs --no-fetch  # local refs only (session start: fast, no network)
  *   --no-sweep                                     # skip the worktree-clean.mjs sweep that runs last (--no-fetch skips it too;
- *                                                  #   the supervisor runs it itself)
+ *                                                  #   the supervisor runs it itself; the temp sweep still runs)
  */
 import { existsSync, rmSync, readdirSync, readFileSync } from 'fs'
 import { execFileSync } from 'child_process'
@@ -23,8 +29,9 @@ import { resolve, dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { listSlots } from './lib/slot.mjs'
 import { samePath } from './lib/orch-folders.mjs'
-import { stopSlotServers } from './lib/slot-procs.mjs'
-import { sweep, removeWorktree } from './worktree-clean.mjs'
+import { stopSlotServers, stopIdleValidating } from './lib/slot-procs.mjs'
+import { sweepTemp, clearSlotCaches, TEMP_MAX_AGE_HOURS } from './lib/temp-sweep.mjs'
+import { sweep, removeWorktree, workChanges } from './worktree-clean.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -70,12 +77,51 @@ function isMergedIntoOriginMain(branch) {
   }
 }
 
-// Server logs under .claude/ are runtime noise, not work.
+const RUN_PREFIX = "orch/"
+
+// Another run branch on origin that already holds `branch` (a program's run branch), or ''. The branch's own remote
+// copy does not count.
+function mergedIntoRunBranch(branch) {
+  if (!branch.startsWith(RUN_PREFIX)) return ''
+  try {
+    return git(['branch', '-r', '--contains', `refs/heads/${branch}`, '--format=%(refname:short)'])
+      .split('\n')
+      .map((r) => r.trim())
+      .filter((r) => r.startsWith(`origin/${RUN_PREFIX}`))
+      .map((r) => r.slice('origin/'.length))
+      .find((r) => r !== branch) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+// A validating slot's branch has shipped: the commit it serves is in origin/main, or origin/<branch> was deleted.
+function validatingMerged(s) {
+  if (s.validating.sha && isCommitInOriginMain(s.validating.sha)) return true
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${s.validating.branch}`], { cwd: repoRoot, stdio: 'ignore' })
+    return false
+  } catch {
+    return true
+  }
+}
+
+function isCommitInOriginMain(commit) {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', commit, 'origin/main'], { cwd: repoRoot, stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// The uncommitted work in a folder (worktree-clean.mjs workChanges: server logs and untracked scratch such as e2e/tmp/
+// probe specs and screens/ left out), as paths.
+function workIn(path) {
+  return workChanges(git(['status', '--porcelain', '--untracked-files=all'], path)).map((l) => l.slice(3))
+}
 function isClean(path) {
-  return git(['status', '--porcelain'], path)
-    .split(/\r?\n/)
-    .filter((l) => l.trim() && !/^\?\? \.claude\/[^/]+\.log$/.test(l.trim()))
-    .length === 0
+  return workIn(path).length === 0
 }
 
 // The runs a live orchestrator run still works on (by run name): its merge folder is never removed.
@@ -106,6 +152,12 @@ function freeMergeFolders() {
     else if (cur && line.startsWith('locked')) cur.locked = true
   }
   if (cur) folders.push(cur)
+  // A detached folder (cleanup steps can leave one) is judged by its HEAD commit instead of a branch.
+  for (const f of folders) if (!f.branch) {
+    try {
+      f.head = git(['rev-parse', 'HEAD'], f.path)
+    } catch { /* unreadable: left alone below */ }
+  }
   const mine = folders.filter((f) => norm(f.path).split('/').pop().startsWith(prefix) && norm(f.path) !== norm(repoRoot))
   if (!mine.length) return
   const live = liveRunNames()
@@ -115,33 +167,39 @@ function freeMergeFolders() {
       console.log(`merge folder ${f.path}: left alone — run ${run} is live`)
       continue
     }
-    if (!f.branch) {
-      console.log(`merge folder ${f.path}: left alone — it is not on a run branch`)
+    if (!f.branch && !f.head) {
+      console.log(`merge folder ${f.path}: left alone — it is not on a run branch and its HEAD cannot be read`)
       continue
     }
     if (f.locked) {
       console.log(`merge folder ${f.path}: left alone — git has it locked`)
       continue
     }
-    let clean = false
+    let work = null
     try {
-      clean = isClean(f.path)
+      work = workIn(f.path)
     } catch (e) {
       console.log(`merge folder ${f.path}: left alone — cannot read its status (${String(e.message).split('\n')[0]})`)
       continue
     }
-    if (!clean) {
-      console.log(`merge folder ${f.path}: left alone — it has uncommitted files`)
+    if (work.length) {
+      console.log(`merge folder ${f.path}: left alone — it has uncommitted files: ${work.slice(0, 3).join(', ')}${work.length > 3 ? ` and ${work.length - 3} more` : ''}`)
       continue
     }
-    if (!isMergedIntoOriginMain(f.branch)) {
+    const inMain = f.branch ? isMergedIntoOriginMain(f.branch) : false
+    const into = f.branch && !inMain ? mergedIntoRunBranch(f.branch) : ''
+    if (f.branch && !inMain && !into) {
       console.log(`merge folder ${f.path}: left alone — run branch ${f.branch} is not merged into origin/main`)
+      continue
+    }
+    if (!f.branch && !isCommitInOriginMain(f.head)) {
+      console.log(`merge folder ${f.path}: left alone — detached at ${f.head.slice(0, 8)}, which is not in origin/main`)
       continue
     }
     // git alone failed on Windows ("Directory not empty" on node_modules) and left 1-2 GB behind: retries, then a
     // scripted delete of the clean folder.
     const r = removeWorktree(repoRoot, f.path)
-    if (r.ok) console.log(`merge folder ${f.path}: removed (run branch ${f.branch} merged; local branch kept)${r.note}`)
+    if (r.ok) console.log(`merge folder ${f.path}: removed (${f.branch ? `run branch ${f.branch} ${into ? `merged into ${into}` : 'merged'}; local branch kept` : `detached at ${f.head.slice(0, 8)}, in origin/main`})${r.note}`)
     else console.log(`merge folder ${f.path}: left alone — ${r.note}`)
   }
 }
@@ -152,14 +210,19 @@ function main() {
   const slots = listSlots()
   if (!slots.length) console.log('FREE_SLOTS: no wt-N worktrees found')
   const live = liveRunHolds()
+  const done = stopIdleValidating({ slots, merged: validatingMerged })
+  for (const d of done.stopped) console.log(`wt-${d.slot}: validating ${d.branch} stopped (${d.why}); servers stopped (${d.lines.length} action(s))`)
+  const stoppedSlots = new Set(done.stopped.map((d) => d.slot))
 
   for (const s of slots) {
+    if (stoppedSlots.has(s.slot)) continue
     if (s.validating && !s.plan) {
       console.log(`wt-${s.slot}: validating ${s.validating.branch} — left alone`)
       continue
     }
     if (s.detached || !s.branch) {
       console.log(`wt-${s.slot}: idle — left alone`)
+      for (const l of clearSlotCaches(s.path, { olderThanHours: TEMP_MAX_AGE_HOURS })) console.log(`wt-${s.slot}: idle — ${l}`)
       continue
     }
     const held = live.find((h) => (h.slot && samePath(h.slot, s.path)) || (h.branch && h.branch === s.branch))
@@ -190,8 +253,11 @@ function main() {
     const planFile = join(s.path, '.worktree-plan')
     if (existsSync(planFile)) rmSync(planFile)
     console.log(`wt-${s.slot}: freed (branch=${s.branch} merged) -> idle @ origin/main; servers stopped (${stopped.length} action(s))`)
+    for (const l of clearSlotCaches(s.path)) console.log(`wt-${s.slot}: ${l}`)
   }
   freeMergeFolders()
+  // The supervisor passes --no-fetch --no-sweep; --no-fetch alone is session start, under a 10-second timeout.
+  if (!process.argv.includes('--no-fetch') || process.argv.includes('--no-sweep')) for (const l of sweepTemp()) console.log(`TEMP_SWEEP: ${l}`)
   // Every other kit-made worktree (dead runs' builder and review folders, agent folders) by worktree-clean's rules.
   // Not at session start (--no-fetch runs under a 10-second timeout that could stop a delete half-way).
   if (!process.argv.includes('--no-sweep') && !process.argv.includes('--no-fetch')) for (const l of sweep({ root: repoRoot })) console.log(`WORKTREE_CLEAN: ${l}`)

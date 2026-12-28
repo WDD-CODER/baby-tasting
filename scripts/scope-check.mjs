@@ -14,8 +14,16 @@
  *   node scripts/scope-check.mjs --tags --plan=<path>
  *   node scripts/scope-check.mjs --tests --plan=<path>
  *   node scripts/scope-check.mjs --reuse --plan=<path> [--diff=<base>]   (REUSE: ok | missing | bad | skipped; exit 1 on missing or bad)
+ *   node scripts/scope-check.mjs --adopt --plan=<path>                   (ADOPT: ok | missing | bad | skipped; exit 1 on missing or bad)
  *
  *   node scripts/scope-check.mjs --defaults --plan=<path>                (DEFAULTS: ok | missing | bad | card missing | skipped; exit 1 on a problem)
+ *   node scripts/scope-check.mjs --caused-by --plan=<path>               (CAUSED_BY: ok | missing | bad | skipped; exit 1 on missing or bad)
+ *   node scripts/scope-check.mjs --recipe --plan=<path>                  (RECIPE: ok | bad | skipped; exit 1 on bad)
+ *
+ *   node scripts/scope-check.mjs --mockups --plan=<path>                 (MOCKUPS: ok | waiting | missing | bad | skipped; exit 1 on missing and bad)
+ * --recipe checks the plan's `Page recipe:` lines against reuse.pageRecipesDoc (scripts/lib/page-recipe.mjs): each id
+ * is a recipe of the doc or `new`; `none` says `no screen: <why>`. A plan with no line passes here; the gate check
+ * scripts/lib/checks/page-recipe.mjs asks for one when the branch adds a component.
  *
  * --diff also prints "SCOPE: test-out <path>" (exit 1) for a changed test file that no scope line naming a test
  * location lists (a broad folder glob such as tools/** does not list the tests under it).
@@ -35,7 +43,8 @@
  *
  * --tags is the save-plan shape lint for Done-when tags (scripts/lib/done-when.mjs): "DONE_WHEN_TAGS: ok" (exit 0)
  * when every Done-when item starts with [auto], [ui] or [human]; else one line per bad item (no tag, an unclosed
- * "[ui", a wrong spelling such as "[UI]") and exit 1.
+ * "[ui", a wrong spelling such as "[UI]") and exit 1. An [auto] command the run may not run (run-plans.mjs
+ * checkProblem: not a package.json script, node tools/… or scripts/…, node --test <files>) is a bad line too.
  *
  * --tests is the save-plan shape lint for test locations (scripts/lib/scope-tests-lint.mjs): when the scope names code
  * and no scope line names a test location it prints "SCOPE_TESTS: warn" and the code lines; "SCOPE_TESTS: ok" when a
@@ -59,9 +68,12 @@ import { activePlanPath, branchPlanPath } from './lib/slot.mjs'
 import { extractScopeGlobs, testRefusals, isSiblingTest, bareLineReason } from './lib/plan-scope.mjs'
 import { listOpenPlans, OPEN_PLAN_DIRS } from './lib/plan-paths.mjs'
 import { parseDependsOn, parseProsePrerequisites } from './lib/plan-deps.mjs'
+import { causedByCheck } from './lib/caused-by.mjs'
+import { planRecipes, recipeLineProblems } from './lib/page-recipe.mjs'
 import { doneWhenTagProblems } from './lib/done-when.mjs'
 import { scopeTestsLint } from './lib/scope-tests-lint.mjs'
 import { runReuseCheck } from './lib/reuse-check.mjs'
+import { runAdoptCheck } from './lib/adopt-check.mjs'
 import { runDefaultsCheck } from './lib/product-defaults.mjs'
 import { parseInvariants, checkPlanArch, diffArchWarnings, decisionWithoutAdr, parseAddedLines } from './lib/invariants.mjs'
 
@@ -350,10 +362,72 @@ function cmdDeps(args) {
   console.log(`DEPENDS_ON: ok${deps.length ? ` (${deps.join(', ')})` : ' (none)'}`)
 }
 
-function cmdTags(args) {
+// A fix plan names the plan whose merge caused its bug (scripts/lib/caused-by.mjs); finish counts it as a Checker miss.
+function cmdCausedBy(args) {
+  if (!args.plan || args.plan === true) fail('--caused-by requires --plan=<path>')
+  const planPath = normalize(args.plan)
+  const planText = readPlanFile(planPath)
+  const nnn = /(?:^|[\\/])(\d{1,4})-[^\\/]*\.plan\.md$/.exec(planPath)?.[1] ?? /^# Plan (\d{1,4})\b/m.exec(planText)?.[1] ?? ''
+  const r = causedByCheck(planText, nnn)
+  console.log(r.line)
+  if (r.status === 'missing' || r.status === 'bad') process.exit(1)
+}
+
+// The plan's `Page recipe:` lines name real recipes (scripts/lib/page-recipe.mjs); the gate asks for a line when needed.
+const PAGE_RECIPES_DOC = "" || ''
+function cmdRecipe(args) {
+  if (!args.plan || args.plan === true) fail('--recipe requires --plan=<path>')
+  const planPath = normalize(args.plan)
+  const doc = args.doc && args.doc !== true ? args.doc : PAGE_RECIPES_DOC
+  const docAbs = doc && (isAbsolute(doc) ? doc : join(repoRoot, doc))
+  if (!doc || !existsSync(docAbs)) {
+    console.log('RECIPE: skipped (no page recipes doc: reuse.pageRecipesDoc)')
+    return
+  }
+  const planText = readPlanFile(planPath)
+  const problems = recipeLineProblems({ planText, docText: readFileSync(docAbs, 'utf8'), docPath: doc })
+  if (problems.length) {
+    console.log('RECIPE: bad')
+    for (const p of problems) console.log(`  ${planPath} ${p}`)
+    process.exit(1)
+  }
+  const ids = planRecipes(planText).map((r) => r.id)
+  console.log(`RECIPE: ok${ids.length ? ` (${ids.join(', ')})` : ' (no Page recipe line)'}`)
+}
+
+// A plan that changes what people see brings its mockups (lib/mockups.mjs). Waiting for the Human's yes does not block the
+// save: the approval line is written into the saved plan.
+async function cmdMockups(args) {
+  if (!args.plan || args.plan === true) fail('--mockups requires --plan=<path>')
+  const { checkLine } = await import('./mockups.mjs')
+  const r = checkLine(repoRoot, normalize(args.plan))
+  console.log(r.line)
+  if (r.state === 'missing' || r.state === 'bad') process.exit(1)
+}
+
+async function cmdTags(args) {
   if (!args.plan || args.plan === true) fail('--tags requires --plan=<path>')
   const planPath = normalize(args.plan)
-  const problems = doneWhenTagProblems(readPlanFile(planPath))
+  const text = readPlanFile(planPath)
+  const problems = doneWhenTagProblems(text)
+  // An [auto] check the run may not run is refused here, at save time, by the run's own rule (run-plans.mjs
+  // checkProblem), not first at the dry run: an npx check maps to the package.json script that runs it.
+  const { autoCommands, checkProblem, suiteSettings } = await import('./run-plans.mjs')
+  const { isWholeSuite } = await import('./lib/builder-tests.mjs')
+  let scripts = {}
+  try { scripts = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')).scripts ?? {} } catch { /* no package.json: no npm scripts */ }
+  const flat = (s) => String(s ?? '').trim().replace(/\s+/g, ' ')
+  for (const c of autoCommands(text)) {
+    let cmd = c
+    if (/^npx /.test(c)) {
+      const name = Object.keys(scripts).find((n) => flat(scripts[n]) === c.replace(/^npx /, '') || flat(scripts[n]) === c)
+      if (!name) { problems.push(`[auto] check the run cannot run: ${c}: no package.json script runs "${c.replace(/^npx /, '')}"`); continue }
+      cmd = `npm run ${name}`
+    }
+    const why = checkProblem(cmd, Object.keys(scripts))
+    if (why) problems.push(`[auto] check the run cannot run: ${why}`)
+    else if (isWholeSuite(cmd, suiteSettings(scripts))) console.log(`DONE_WHEN_TAGS: note — ${cmd} is a whole suite; the gate runs it anyway, name a focused check`)
+  }
   if (problems.length) {
     console.log('DONE_WHEN_TAGS: bad')
     for (const p of problems) console.log(`  ${planPath} ${p}`)
@@ -393,16 +467,20 @@ for (const flag of ['diff', 'plan', 'base']) {
 }
 
 if (args.reuse) process.exit(runReuseCheck({ args, repoRoot }))
+if (args.adopt) process.exit(runAdoptCheck({ args, repoRoot }))
 if (args.defaults) process.exit(runDefaultsCheck({ args, repoRoot }))
 
 if (args.arch && args.diff) cmdArchDiff(args)
 else if (args.arch && args.plan) cmdArchPlan(args)
 else if (args.arch) fail('--arch needs --plan=<p> or --diff=<base>')
 else if (args.deps) cmdDeps(args)
-else if (args.tags) cmdTags(args)
+else if (args['caused-by']) cmdCausedBy(args)
+else if (args.recipe) cmdRecipe(args)
+else if (args.tags) await cmdTags(args)
+else if (args.mockups) await cmdMockups(args)
 else if (args.tests) cmdTests(args)
 else if (args.file) cmdFile(args)
 else if (args.diff) cmdDiff(args)
 else if (args.overlap) cmdOverlap(args)
 else if (args.drift) cmdDrift(args)
-else fail('usage: --file=<p> | --diff=<base> | --overlap --plan=<p> | --drift [--plan=<p>] | --arch --plan=<p> | --arch --diff=<base> | --deps --plan=<p> | --tags --plan=<p> | --tests --plan=<p> | --reuse --plan=<p> | --defaults --plan=<p>')
+else fail('usage: --file=<p> | --diff=<base> | --overlap --plan=<p> | --drift [--plan=<p>] | --arch --plan=<p> | --arch --diff=<base> | --deps --plan=<p> | --caused-by --plan=<p> | --recipe --plan=<p> | --tags --plan=<p> | --mockups --plan=<p> | --tests --plan=<p> | --reuse --plan=<p> | --adopt --plan=<p> | --defaults --plan=<p>')

@@ -1,7 +1,7 @@
 ---
 name: github-sync
 description: Once-a-day sync at session start or after time away — pulls with rebase, cleans up remote branches listed in `.worktree-cleanup`, prunes merged locals, and summarizes open PRs and the project state for this session. Use when a session begins, when the user says "sync", "pull", "what changed", "I'm back", or when `git status` shows the branch is behind. Skips itself if it already ran today.
-allowed-tools: Bash(node scripts/github-sync-gate.mjs *) Bash(git status *) Bash(git fetch *) Bash(git branch *) Bash(git log *) Bash(gh pr list *)
+allowed-tools: Bash(node scripts/github-sync-gate.mjs *) Bash(git status *) Bash(git fetch *) Bash(git branch *) Bash(git log *) Bash(gh pr list *) Bash(bash scripts/prune-old-sessions.sh) Bash(bash scripts/prune-merged-worktrees.sh)
 context: fork
 model: haiku
 ---
@@ -21,7 +21,7 @@ If the first line is `GATE: already-ran`, print `✓ GitHub sync already ran tod
 
 ## 1. Remote cleanup (only if `CLEANUP` listed branches)
 
-For each branch in `.worktree-cleanup`: `git push origin --delete <branch>`. "remote ref does not exist" means it is already gone — log `✓ Already gone: <branch>` and move on. When all entries are processed, delete `.worktree-cleanup` and run `git fetch --prune`. The file is the hand-off from `/cleanup` in a slot that cannot push deletes itself; leaving it behind would re-delete on every sync.
+For each branch in `.worktree-cleanup`: `git push origin --delete <branch>`. "remote ref does not exist" means it is already gone — log `✓ Already gone: <branch>` and move on. When all entries are processed, delete `.worktree-cleanup` and run `git fetch --prune`. The file is the hand-off from a slot that cannot push deletes itself; leaving it behind would re-delete on every sync.
 
 ## 2. Sync
 
@@ -29,6 +29,7 @@ For each branch in `.worktree-cleanup`: `git push origin --delete <branch>`. "re
 - `git pull --rebase` (rebase keeps the Planner/Worker history linear, which `plan-ledger-check` relies on).
 - On a conflict: `git rebase --abort`, stop, and report `ASK: rebase conflict in <files>` — do not resolve someone else's work.
 - List local branches already merged into `main` (`git branch --merged main`) under `ASK: delete these merged branches?` — never delete them yourself.
+- `bash scripts/prune-old-sessions.sh` and `bash scripts/prune-merged-worktrees.sh` only list (session folders older than 14 days; merged folders under `.claude/worktrees/`). Anything listed → `ASK: delete these?`; the same two with `--confirm` only after the Human's yes.
 
 ## 3. Session intelligence
 

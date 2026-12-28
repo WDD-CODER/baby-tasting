@@ -3,8 +3,9 @@
  *
  *   node scripts/reuse-lint.mjs --diff=<base>       the added lines that look like a copy of a family; exit 1 when a
  *                                                   `reuse-copy.<family>` count rose above paths.debtBaseline
- *   node scripts/reuse-lint.mjs --check-registry    exit 1 when a path in the registry is gone, or a rule names a family
- *                                                   the registry has no heading for   [--registry=<path>]
+ *   node scripts/reuse-lint.mjs --check-registry    exit 1 when a path in the registry is gone, a rule names a family
+ *                                                   the registry has no heading for, or a family's `layout:` line names
+ *                                                   a breakpoint the project does not define   [--registry=<path>]
  *
  * Rules are data in the project's scripts/lib/registry-families.mjs (the seed explains the shape). An old copy never blocks
  * (it is in the baseline); a new one does. Output: "REUSE: copy <rule> <family> <file>:<line> — <hint>", then
@@ -15,7 +16,9 @@ import { resolve, dirname, join, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { addedItems } from './lib/diff-items.mjs'
 import { normalizeCounts, readBaseline, compare } from './lib/debt-baseline.mjs'
-import { readRegistryFile, REGISTRY_PATH } from './lib/registry.mjs'
+import { readRegistryFile, REGISTRY_PATH, layoutProblems } from './lib/registry.mjs'
+import { breakpointsOf } from './styleqa/breakpoints.mjs'
+import { loadSettings } from './styleqa/config.mjs'
 import { loadRules, lintAddedLines, countCopies, checkRegistry, projectFiles } from './lib/checks/reuse-copies.mjs'
 import { CHECKS_CONFIG, isEntry } from './kit-checks.mjs'
 
@@ -49,6 +52,11 @@ export async function main(argv = process.argv.slice(2), root = repoRoot, print 
         exists: (p) => existsSync(isAbsolute(p) ? p : join(root, p)),
         files: () => (files ??= projectFiles(root)),
       })
+      // `layout:` lines name only the project's own breakpoints (--breakpoints=a,b and --settings=<file> are for tests).
+      if (registry.families.some((f) => Object.keys(f.layout ?? {}).length)) {
+        const names = typeof args.breakpoints === 'string' ? args.breakpoints.split(',').map((s) => s.trim()).filter(Boolean) : breakpointsOf(root, loadSettings(typeof args.settings === 'string' ? resolve(args.settings) : null)).map((b) => b.name)
+        problems.push(...layoutProblems(registry, names))
+      }
       for (const p of problems) print(p)
       if (!problems.length) print(`REUSE: registry ok (${registry.families.length} families, ${new Set(registry.paths.map((p) => p.path)).size} paths)`)
       return problems.length ? 1 : 0

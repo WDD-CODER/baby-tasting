@@ -17,7 +17,7 @@ Use plain `gh` / `git` / `npx` / `npm` shell only — identical from Claude Code
 | `build` | `.github/workflows/ci.yml` | Build → `[build]` |
 | `test` | `.github/workflows/ci.yml` | Unit tests → `[test]` |
 | `gitleaks` | `.github/workflows/ci.yml` | Secret scan (gitleaks) → `[security-scan]` |
-| `ci` | `.github/workflows/ci.yml` | Aggregator — if red, inspect failed dependency (`lint` / `build` / `test` / `gitleaks`). Docs-only PRs may skip `lint`/`build`/`test` while `gitleaks` + `ci` still run. |
+| `ci` | `.github/workflows/ci.yml` | Aggregator — if red, inspect failed dependency (`lint` / `build` / `test` / `gitleaks`). Docs-only PRs and docs-only pushes to main skip `lint`/`build`/`test` while `gitleaks` + `ci` still run (a push with no usable base commit runs everything). |
 | `security` | `.github/workflows/security.yml` | npm audit (root/server) → `[audit]`; Semgrep OWASP Top Ten → `[security-scan]` |
 
 ---
@@ -31,6 +31,10 @@ gh pr checks
 - Resolve the PR for the current branch if needed (`gh pr view --json number,url,headRefName`).
 - If every check is green → report all green and **stop**.
 - If any check is pending → wait with `gh pr checks --watch`, then re-evaluate.
+- If the failed checks are jobs GitHub never started because Actions has no budget, or CI is switched to this PC (no
+  checks at all; `node scripts/local-ci.mjs --which` says local) → run
+  `node scripts/local-ci.mjs --pr <n>` (it checks that itself; `docs/agent/local-ci.md`). It passes → the PR is green
+  through `local-ci`; it fails → Diagnose its failing command like a failed check. This is not a fix round.
 - If any check failed → continue to Diagnose.
 
 ---

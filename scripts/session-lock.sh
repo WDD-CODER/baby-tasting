@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # session-lock.sh — liveness lock helpers, used by the Planner-Worker slot model.
-# Sourced by session-manifest-hook.py's shell fallback caller, handoff-check.sh
-# (release_lock), and take-plan.mjs (claim_lock, via Git Bash). Not meant to be
-# run directly.
+# Sourced by handoff-check.sh (release_lock) and take-plan.mjs (claim_lock, via
+# Git Bash). Not meant to be run directly.
 
 STALE_MINUTES="${STALE_MINUTES:-45}"
 

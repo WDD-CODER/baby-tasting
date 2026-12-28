@@ -38,6 +38,15 @@ file. Checks: S1–S3 stylesheet literals, L/U/T/G/A measured in the browser, V1
 IDs are stable (`V3-1a2b3c4d`): the same defect keeps its ID across runs, and the status is `new`, `known` or `gone`.
 Measured findings carry no severity; visual findings are `high`, `medium` or `low`. The finding store is `<outDir>/known.json`.
 
+## Layout per breakpoint
+
+A registry family may carry `layout:` lines, one per breakpoint name of the project (`- layout: phone: row actions collapse
+into one ⋮ menu`; the names come from the breakpoint tokens in `styleqa.tokenFiles`). `node scripts/reuse-lint.mjs
+--check-registry` refuses a name the project does not define. Builders get the lines of the families their plan names;
+the visual check gives the reviewer the line of each screenshot's breakpoint. `node scripts/styleqa/layout-draft.mjs
+[--dry-run] [--facts=<file>]` drafts the missing lines from each family's `@media` rules (and a sweep's measured facts) into a
+proposal file for one approval; it never writes the registry. Sync prints one `NOTE layout:` line while families lack lines.
+
 ## What a run costs
 
 - **Measured**: no model, no tokens — a browser and the scripts only.

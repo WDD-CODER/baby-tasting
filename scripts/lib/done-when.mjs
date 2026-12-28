@@ -4,7 +4,7 @@
  * orchestrator holds the builder's cards against). Pure: callers pass the plan text.
  */
 /** A `## Goals & Success Criteria`, `## Success Criteria` or `## Done when` heading: where Done-when items live. */
-const DONE_WHEN_SECTION_RE = /^##\s+.*(?:success criteria|done[- ]when)/i
+export const DONE_WHEN_SECTION_RE = /^##\s+.*(?:success criteria|done[- ]when)/i
 
 /** The plan's `[ui]` items, verbatim without the tag, in file order — only from its Done-when sections (Goals &
  *  Success Criteria, Success Criteria, Done when): a `[ui]` bullet in the notes or the sub-tasks is not an item. */

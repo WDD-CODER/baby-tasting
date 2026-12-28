@@ -1,6 +1,6 @@
 ---
 name: brief-detection
-description: Recognizes a pasted Plan Contract, a structured brief, or a feature request written in plain prose in the user's message, and gates it before any other tool call — a Plan Contract goes to the Planner protocol or save-plan; a brief or a feature request gets the a/b/c choice (refine it with the Architect + PM review / plan it with /plan / just discuss). Use whenever a message has markdown H2 headers like `## Goal`, `## Scope`, `## Steps`, `## Rules`, `## Done when`, `## Milestones`, `## Atomic Sub-tasks` or a `# Plan` title, and whenever a message in the main folder asks in a few sentences to build, add, change, fix or remove something in the product — from any source (human paste, Cursor, another agent).
+description: Recognizes a pasted Plan Contract, a structured brief, or a feature request written in plain prose in the user's message, and gates it before any other tool call — a Plan Contract goes to the Planner protocol or save-plan; a brief or a feature request gets the a/b/c choice (refine it with the Architect + PM review / plan it with /plan / just discuss). Use whenever a message has markdown H2 headers like `## Goal`, `## Scope`, `## Steps`, `## Rules`, `## Done when`, `## Milestones`, `## Atomic Sub-tasks` or a `# Plan` title, and whenever a message in the main folder asks in a few sentences to build, add, change, fix or remove something in the product — from any source (human paste, Cursor, another agent). Also read its section "A bug to fix" before fixing any bug, in any folder.
 user-invocable: false
 ---
 
@@ -26,6 +26,8 @@ Then check `git branch --show-current`:
 
 No a/b/c gate for a Plan Contract, and no plan file written here — save-plan does that.
 
+A brief that names a parent plan (`plans/NNN-*.plan.md`) not on disk: stop, say it is missing, and offer `run save-plan now | proceed ad-hoc (parent plan: none) | cancel`.
+
 ## 2. Which gate (only when it is not a Plan Contract)
 
 Count these H2 headers (case-insensitive) in the user's message:
@@ -47,7 +49,7 @@ Count these H2 headers (case-insensitive) in the user's message:
 It is never a feature request when it is:
 
 - a question, or chat about the product — also a request phrased as a question ("Can you add X? …"): answer it, and offer the gate in one line if it turns out to be a change request;
-- a small change: one file, a typo or a one-line fix ("Fix the typo in the header."). In the main folder, say in one line that code changes are made in a slot (`/feat`, or a plan), without the gate;
+- a small change: one file, a typo or a one-line fix ("Fix the typo in the header."). In the main folder, say in one line that code changes are made in a slot (a `fix/` branch, or a plan), without the gate; a bug follows §4;
 - a slash command, or `execute plan NNN`;
 - a request to run, check, explain or review something;
 - an answer to a question you just asked;
@@ -95,6 +97,14 @@ Stop and wait. Anything other than an explicit `b` or `c` ("yes", "go", blank) m
 | a | Run the **Architect + PM review** in `.claude/commands/plan.md` on the brief as written (its "On a brief" rules: codebase facts, Human decisions, testability, overlap). Print the `ARCHITECT + PM REVIEW` block, then ask its `open:` questions. Save nothing and write no plan. When the gaps are settled, offer **b**. |
 | b | **Main folder (Planner):** run `/plan` with the brief. `/plan` reviews it, the Human approves it, and save-plan saves and pushes it. End with `/plan`'s hand-off: a Worker claims the plan in a free slot with `take-plan` ("execute plan NNN"). The Planner does not start the work. **In a slot (Worker):** if the brief belongs to this slot's plan, add its tasks to that plan (save-plan's mid-flight sync) and stay inside the plan's scope. Otherwise say it needs a plan from the main folder. |
 | c | Acknowledge it and treat it as documentation. No review, no plan. |
+
+## 4. A bug to fix
+
+- Find the root cause first; never fix only the symptom.
+- Write a test that fails before the fix and passes after it.
+- At most 3 tries, then stop and report what was tried.
+- Match each file's existing style; never reformat untouched lines.
+- When this folder is on `main` or busy, the fix gets its own checkout: `node scripts/worktree-clean.mjs add fix-<name> --branch fix/<slug>`, and `node scripts/worktree-clean.mjs remove <folder>` once it is merged. Never delete the folder another way; one it keeps prints why.
 
 ## Scope of this skill
 

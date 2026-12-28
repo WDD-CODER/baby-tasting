@@ -9,7 +9,7 @@
  * branch exists, so a relaunch leaves the merged plans out). The merged plans are read from origin/<run branch> after a
  * fetch; the local branch only when origin has none. A local branch that is not in origin's history gives `warning`. `blockedBy()` is the rule the old workflow runtime used (moved
  * here before the runtime was deleted): a parked plan skips the later plans that depend on it, or share its files, and
- * the plans that depend on those. `afterPark()` applies orchestrator.onPark ("dependents" or "all").
+ * the plans that depend on those. `afterPark()` applies orchestrator.onPark ("dependents", "depends-on" or "all").
  */
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
@@ -53,9 +53,10 @@ export function runOrder({ root, plans, runBranch = null }) {
  * The later plans a park blocks, from the order's unmet edges ({ from, to, reason, lock? }: `to` needs `from`; a `lock`
  * edge is a scope overlap, either way). Returns Map<nnn, reason>: first every later plan reachable over dependency edges
  * from a parked plan (`depends on parked <root>`), then every later plan with a lock edge to a parked plan (`shares
- * files with parked <NNN>`), then the plans that depend on those (`depends on parked <root>`).
+ * files with parked <NNN>`), then the plans that depend on those (`depends on parked <root>`). `shared: false`
+ * (onPark "depends-on") leaves the lock edges out: a parked plan is not merged, so its files are free for the others.
  */
-export function blockedBy(parkedNnns, laterNnns, edges) {
+export function blockedBy(parkedNnns, laterNnns, edges, { shared: sharedBlocks = true } = {}) {
   const later = new Set(laterNnns)
   const out = new Map()
   const reach = (start, root) => {
@@ -72,6 +73,7 @@ export function blockedBy(parkedNnns, laterNnns, edges) {
     }
   }
   for (const p of parkedNnns) reach(p, p)
+  if (!sharedBlocks) return out
   const shared = []
   for (const p of parkedNnns) {
     for (const e of edges) {
@@ -95,13 +97,30 @@ export function unitsOf(wave, locks = []) {
 
 /**
  * What a park does to the later waves. onPark "dependents": the blocked plans (Map nnn → reason) are taken out and the
- * rest go on; "all" (or an order without edges): every later plan is blocked with `not started: <why>`.
+ * rest go on; "depends-on": the same, but only a real `Depends-on` blocks, not a shared file; "all" (or an order without edges): every later plan is blocked with `not started: <why>`.
  */
 export function afterPark({ parked, laterWaves, edges, onPark = 'dependents', why = '' }) {
   const later = laterWaves.flat()
-  if (onPark === 'dependents' && Array.isArray(edges)) {
-    const blocked = blockedBy(parked, later, edges)
+  if (['dependents', 'depends-on'].includes(onPark) && Array.isArray(edges)) {
+    const blocked = blockedBy(parked, later, edges, { shared: onPark !== 'depends-on' })
     return { blocked, waves: laterWaves.map((w) => w.filter((p) => !blocked.has(p))) }
   }
   return { blocked: new Map(later.map((p) => [p, `not started: ${why || `parked ${parked.join(', ')}`}`])), waves: laterWaves.map(() => []) }
+}
+
+/**
+ * May `nnn` start now? Its `Depends-on` plans of the same run (the order's unmet non-lock edges that end at it) must be
+ * `merged`: a parked or skipped one skips it (`depends on parked <root>`), an asking or held one holds it on that plan,
+ * one still building makes it wait; a plan that has not started yet is left to the wave order (go).
+ * Returns { go: true } | { skip: reason } | { hold: dep, reason } | { wait: dep }.
+ */
+export function depGate({ nnn, edges = [], all = [], merged = new Set(), parked = new Set(), asking = new Set(), held = new Set(), building = new Set() }) {
+  const deps = [...new Set(edges.filter((e) => !e.lock && e.to === nnn && e.from !== nnn && all.includes(e.from)).map((e) => e.from))].filter((d) => !merged.has(d))
+  const dead = deps.find((d) => parked.has(d))
+  if (dead) return { skip: `depends on parked ${dead}` }
+  const asked = deps.find((d) => asking.has(d) || held.has(d))
+  if (asked) return { hold: asked, reason: `depends on ${asked}, which waits on an answer` }
+  const busy = deps.find((d) => building.has(d))
+  if (busy) return { wait: busy }
+  return { go: true }
 }

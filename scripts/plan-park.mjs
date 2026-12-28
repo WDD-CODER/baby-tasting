@@ -9,6 +9,7 @@
  *   2. save      the uncommitted work goes to park/<run>-<NNN> on origin (`orch-state.mjs park-save`, which also frees a slot)
  *   3. lock      the folder's .claude/.session-lock is deleted
  *   4. folder    a slot still claimed is released (`orch-state.mjs release`: never discards); a folder of its own is
+ *                kept while its run is not finished (the next attempt reuses it and its packages), else
  *                `git worktree remove --force`d — only after step 2 saved or found nothing to save
  *   5. branch    the local park/<run>-<NNN> branch is deleted once origin holds the same commit (the remote one stays)
  *   6. record    the park is written to .claude/orchestrator-runs/<run>/status.json once (`orch-state.mjs park-record`);
@@ -102,7 +103,16 @@ const statusRun = () => {
   }
   return best?.run ?? null
 }
-const RUN_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
+// True while run `name` has not finished: its status.json says a phase other than `finished`.
+const runUnfinished = (name) => {
+  try {
+    const s = JSON.parse(readFileSync(join(root, '.claude', 'orchestrator-runs', name, 'status.json'), 'utf8'))
+    return Boolean(s.phase) && s.phase !== 'finished'
+  } catch {
+    return false
+  }
+}
+const RUN_RE =/^[a-z0-9][a-z0-9-]{0,39}$/
 let run = RUN_RE.test(String(args.run ?? '')) ? String(args.run) : null
 if (!run && slot) run = markerRun(slot.path)
 if (!run) run = statusRun()
@@ -161,6 +171,14 @@ else if (slot) {
     const r = orch('release', `--run=${run}`, `--plan=${nnn}`)
     log('folder', r.ok ? (r.released ? `slot wt-${slot.slot} released` : `slot wt-${slot.slot} kept — ${r.why}`) : `slot wt-${slot.slot} not released: ${r.error}`)
   } else log('folder', `slot wt-${slot.slot} already free`)
+} else if (runUnfinished(run)) {
+  // The run goes on (or is relaunched): the next attempt reuses this folder, its packages and install markers, instead of
+  // a fresh folder and a full install. The work is on origin (step 2); the folder is clean. The sweep removes it once the
+  // run has finished (worktree-clean.mjs).
+  // Detached, so the plan branch is free to become park/<run>-<NNN> (orch-state.mjs park renames it next); the relaunch
+  // puts the folder back on the plan branch it cuts from the park branch.
+  const d = git(folder, 'switch', '--quiet', '--detach')
+  log('folder', `${posix(folder)} kept for the next attempt — run ${run} is not finished (packages and install markers stay)${d.status === 0 ? '; detached' : `; not detached: ${d.err.split('\n').pop()}`}`)
 } else {
   const r = git(root, 'worktree', 'remove', '--force', folder)
   git(root, 'worktree', 'prune')

@@ -37,8 +37,9 @@ import { readFileSync, readdirSync, existsSync, statSync, realpathSync, unlinkSy
 import { spawnSync } from 'child_process'
 import { join, resolve, dirname, relative, isAbsolute, basename } from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
-import { OPEN_PLAN_RE, findOpenPlan } from './plan-paths.mjs'
+import { OPEN_PLAN_RE, MOCKUP_RE, findOpenPlan } from './plan-paths.mjs'
 import { dbWriteAsk, builderMarker } from './db-write.mjs'
+import { editProblem, forgedApproval, maybeVisible } from './mockups.mjs'
 
 const MAIN_BRANCHES = ['main', 'master']
 // Gitignored runtime files the workflow writes on main: never a branch decision.
@@ -455,6 +456,9 @@ export function nativePath(p, env = process.env) {
   return p
 }
 
+// A write call with a literal path in a `node -e` body (best-effort: a built path is not seen).
+const NODE_WRITE_RE = /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream)\s*\(\s*(['"`])([^'"`$\n]+)\1/g
+
 /** Files a Bash command writes: [{ path }] or [{ unresolved: '<word>' }]. */
 export function bashWrites(command, cwd, env = process.env) {
   const targets = []
@@ -497,6 +501,12 @@ export function bashWrites(command, cwd, env = process.env) {
     if ((name === 'bash' || name === 'sh') && args.some((a) => a.w === '-c')) {
       const body = args[args.findIndex((a) => a.w === '-c') + 1]
       if (body) for (const t of bashWrites(body.w, dir, env)) targets.push(t)
+      return
+    }
+    if (/^node(js)?(\.exe)?$/.test(name)) {
+      const i = args.findIndex((a) => /^(-e|-p|-pe|--eval|--print)$/.test(a.w))
+      const body = i < 0 ? '' : (args[i + 1]?.w ?? '')
+      for (const m of body.matchAll(NODE_WRITE_RE)) add({ w: m[2], dyn: false }, dir)
       return
     }
     if (name === 'tee' || name === 'touch' || name === 'truncate') {
@@ -636,10 +646,11 @@ export function bashWrites(command, cwd, env = process.env) {
 //     find, env, sudo, timeout, nice, nohup, command, builtin and similar wrappers/interpreters (DENY_WORDS), nor a
 //     write command anywhere but the command name above — so no `bash -c` / `-ce` / `-o x -c` variant, no script
 //     read from stdin, a here-document or /dev/fd, and no wrapper prefix can carry a write past the reader;
-//   - every `((…))`, `$((…))`, `$[…]` and `[[ … ]]` is pure numbers and operators: an identifier there can name a
-//     variable holding `a[$(cmd)]`, which bash runs while it evaluates the expression;
-//   - every `$(…)` / backtick body has no `>` redirect (only a `N>&M` duplication), no `<(…)`/`>(…)`, and none of
-//     the words above;
+//   - every `((…))`, `$((…))`, `$[…]` and `[[ … -eq|-v … ]]` is pure numbers and operators: an identifier there can
+//     name a variable holding `a[$(cmd)]`, which bash runs while it evaluates the expression (a name in a string or
+//     file test counts only when the command also writes into a repository);
+//   - every `$(…)` / backtick body has no `>` redirect (only a `N>&M` duplication or a /dev/null-style sink), no
+//     `<(…)`/`>(…)`, and none of the words above (a `sed` that only reads, readOnlySed, is not one of them);
 //   - nothing it cannot read for sure is present: `$'…'`, `$"…"`, `${…}` other than `${NAME}`, a `((…))` with
 //     parens/quotes/substitutions inside, a process substitution glued to text, a command name built at run time or
 //     holding a glob/subscript, an unclosed quote/construct or here-document.
@@ -668,6 +679,35 @@ const cmdBase = (w) =>
     .toLowerCase()
     .replace(/\.(?:exe|com|bat|cmd)$/, '')
 const IDENT_RE = /[A-Za-z_]/
+// The [[ … ]] operators that evaluate their operands as arithmetic (or a subscript): a name there can run code.
+const ARITH_TEST_RE = /(?:^|\s)-(?:eq|ne|lt|le|gt|ge|v|R)(?=\s|$)/
+// A sed that only reads: no -i or -f, and a script of print / delete / quit / substitute commands, never w, r or e.
+const SED_FLAG_RE = /^(?:-[nErsuz]+|--(?:quiet|silent|regexp-extended|posix|separate|unbuffered|null-data))$/
+const SED_ADDR = String.raw`(?:\d+|\$|\/(?:\\.|[^\/\\\n])*\/I?)`
+const SED_SUB = String.raw`s([\/|#,:])(?:\\.|(?!\1)[^\\\n])*\1(?:\\.|(?!\1)[^\\\n])*\1[gpiI0-9]*`
+const SED_CMD_RE = new RegExp(String.raw`\s*(?:${SED_ADDR})?(?:\s*,\s*[+~]?(?:${SED_ADDR})?)?\s*!?\s*(?:[pPdDqQlnN=]|${SED_SUB})\s*(?:;|\n|$)`, 'y')
+const safeSedScript = (s) => {
+  SED_CMD_RE.lastIndex = 0
+  while (SED_CMD_RE.test(s)) if (SED_CMD_RE.lastIndex >= s.length) return true
+  return false
+}
+/** Do these sed arguments (strictScan words) only read? A script's $… parts are already dropped from its value. */
+function readOnlySed(args) {
+  const scripts = []
+  let expr = false
+  let first = null
+  for (let i = 0; i < args.length; i++) {
+    const v = args[i].value
+    if (v === '--expression' || /^-[nErsuz]*e$/.test(v)) {
+      expr = true
+      scripts.push(args[++i]?.value ?? '')
+    } else if (v.startsWith('-') && v !== '-') {
+      if (!SED_FLAG_RE.test(v)) return false
+    } else first ??= v
+  }
+  if (!expr) scripts.push(first ?? '')
+  return scripts.every(safeSedScript)
+}
 const odd = (s, ch) => (s.split(ch).length - 1) % 2 === 1
 
 /** Does the raw command use a construct that can hide how it parses? */
@@ -866,13 +906,14 @@ function strictScan(src, level, cwd, env, facts, off = 0) {
     // command no wrapper prefix runs; every other word that runs or hides code is refused, quoted or not.
     const inPlace = (name === 'sed' || name === 'perl') && args.some((a) => /^-[a-zA-Z]*i/.test(a.value) || a.value.startsWith('--in-place'))
     const plainWrite = lvl === 0 && (STRICT_WRITE_CMDS.has(name) || inPlace)
+    const readSed = name === 'sed' && readOnlySed(args)
     for (const w of words) {
       if (w.arith || w.procsub) continue
-      if (w === cmd0 && plainWrite) continue
+      if (w === cmd0 && (plainWrite || readSed)) continue
       const b = cmdBase(w.value)
       if (denyWord(b)) deny(`${b}${lvl > 0 ? ' inside a substitution' : ''} — a shell, interpreter, wrapper or write the guard cannot follow`)
       else if (w === cmd0 && b === '.') deny('. (source)')
-      else if (w === cmd0 && w.glob && w.value !== '[') deny(`a command name with a glob or subscript (${w.raw})`)
+      else if (w === cmd0 && w.glob && w.value !== '[' && !w.keyword) deny(`a command name with a glob or subscript (${w.raw})`)
     }
     if (!cmd0) return
     if (name === 'cd' || name === 'pushd' || name === 'popd') {
@@ -952,9 +993,9 @@ function strictScan(src, level, cwd, env, facts, off = 0) {
         if (!t.raw) sfail(`a ${op} redirect without a plain target`)
         if (op === '<' || op === '<<<' || op === '<&') continue
         if (op === '>&' && /^(\d+|-)$/.test(t.value) && !t.dyn) continue
-        // Inside a substitution only a `N>&M` duplication passes; any other `>`, even to /dev/null, is refused.
-        if (lvl > 0) deny(`a ${op} redirect inside a substitution (${op} ${t.raw})`)
+        // Inside a substitution only a `N>&M` duplication or a /dev/null-style sink passes: neither writes a file.
         if (!t.dyn && DEV_SINKS.has(t.value)) continue
+        if (lvl > 0) deny(`a ${op} redirect inside a substitution (${op} ${t.raw})`)
         if (lvl > 0) sfail(`a write inside a substitution (${op} ${t.raw})`)
         if (t.dyn || t.glob) sfail(`a write to a target that is not a plain path (${t.raw})`)
         writes.push({ kind: 'redir', lit: t.value, abs: abs(t.value) })
@@ -1004,13 +1045,16 @@ function strictScan(src, level, cwd, env, facts, off = 0) {
           test = false
           // Deny by default: `[[ … ]]` evaluates names arithmetically (-eq, -v a[…]), which runs a[$(cmd)].
           const body = src.slice(testFrom, pos - w.raw.length)
-          if (IDENT_RE.test(body)) deny(`a name inside [[ … ]] (${body.trim()}): only numbers and operators`)
+          // A string or file test (-f, ==) runs nothing by itself: it counts only beside a write into a repository.
+          const why = `a name inside [[ … ]] (${body.trim()}): only numbers and operators`
+          if (IDENT_RE.test(body)) (ARITH_TEST_RE.test(body) ? facts.deny : facts.testNames).push(why)
         }
         continue
       }
       if (w.value === '[[' && !w.quoted && !redirected && words.every((x) => RESERVED.has(x.value) && !x.quoted)) {
         testFrom = pos
         test = true
+        w.keyword = true // the test keyword, not a command named [[
         words.push(w)
         continue
       }
@@ -1033,7 +1077,7 @@ export function strictShell(command, cwd, targets, env = process.env) {
   const cmd = String(command)
   if (!complexShell(cmd) || !shellWrites(cmd)) return null
   let writes
-  const facts = { deny: [], cmp: [] }
+  const facts = { deny: [], cmp: [], testNames: [] }
   try {
     writes = strictScan(cmd, 0, cwd, env, facts)
   } catch (e) {
@@ -1048,6 +1092,9 @@ export function strictShell(command, cwd, targets, env = process.env) {
     if (!shellWrites(chars.join(''))) return null
   }
   if (facts.deny.length) return facts.deny[0]
+  const inRepo = (p) => !p || !!worktreeOf(existingAncestor(p))
+  const writesRepo = (w) => (w.kind === 'redir' ? inRepo(w.abs) : w.args.some((a) => !a.lit.startsWith('-') && inRepo(a.abs)))
+  if (facts.testNames.length && writes.some(writesRepo)) return facts.testNames[0]
   const paths = targets.filter((t) => t.path).map((t) => t.path)
   const found = (p, parentOk) => !!p && paths.some((t) => same(t, p) || (parentOk && same(dirname(t), p)))
   for (const w of writes) {
@@ -1155,7 +1202,7 @@ function scopeRule(here, file, branch) {
 }
 
 /** Is this repo-relative path one that stays writable on main (plans, the todo list, runtime files)? */
-const mainAllowed = (rel) => OPEN_PLAN_RE.test(rel) || rel === '.claude/todo.md' || RUNTIME_ON_MAIN.some((re) => re.test(rel))
+const mainAllowed = (rel) => OPEN_PLAN_RE.test(rel) || MOCKUP_RE.test(rel) || rel === '.claude/todo.md' || RUNTIME_ON_MAIN.some((re) => re.test(rel))
 
 /**
  * The decision when the real check could not run (another worktree's guard gave no answer, or the delegation depth
@@ -1171,7 +1218,7 @@ function localFallback(mode, wt, file, why) {
 function branchRule(here, file, branch, tool) {
   if (!MAIN_BRANCHES.includes(branch)) return allow()
   const rel = toPosix(relative(canon(here.root), canon(file)))
-  if (OPEN_PLAN_RE.test(rel) || rel === '.claude/todo.md') return allow(`BRANCH_GUARD: Planner admin bypass - ${rel} stays on ${branch}.`)
+  if (OPEN_PLAN_RE.test(rel) || MOCKUP_RE.test(rel) || rel === '.claude/todo.md') return allow(`BRANCH_GUARD: Planner admin bypass - ${rel} stays on ${branch}.`)
   if (RUNTIME_ON_MAIN.some((re) => re.test(rel))) return allow()
   if (!existsSync(join(here.root, '.worktree-port'))) {
     return deny(`BRANCH_GUARD: the Planner folder stays on ${branch} - only plans/*.plan.md and .claude/todo.md are written here${tool === 'Bash' ? ` (a shell command writes ${rel})` : ''}. Do code work in a wt-N slot (take-plan). If the Human explicitly wants it done in this folder, create the branch first (git switch -c <type>/<slug>) and tell them every session in this folder moves with it.`)
@@ -1199,7 +1246,21 @@ function decideFile(mode, here, file, tool) {
     return localFallback(mode, wt, file, 'delegation depth used up')
   }
   const branch = currentBranch(here)
-  return mode === 'scope' ? scopeRule(here, file, branch) : branchRule(here, file, branch, tool)
+  if (mode !== 'scope') return branchRule(here, file, branch, tool)
+  const r = scopeRule(here, file, branch)
+  return r.decision === 'deny' ? r : lookRule(here, file, branch) ?? r
+}
+
+/** A page file changes only with an approved mockup (lib/mockups.mjs). A run's builder is never stopped by it: the run lists what it added. */
+function lookRule(here, file, branch) {
+  const rel = toPosix(relative(canon(here.root), canon(file)))
+  try {
+    if (builderMarker(here.root)) return null
+    const why = editProblem({ root: here.root, file: rel, plan: scopedPlan(here.root, branch) })
+    return why ? deny(why) : null
+  } catch (e) {
+    return maybeVisible(rel) ? deny(`MOCKUPS: could not check whether ${rel} has an approved mockup (${String(e?.message ?? e).split('\n')[0]}) - write refused until it can. Run npm ci in scripts/ and retry.`) : null
+  }
 }
 
 function existingAncestor(p) {
@@ -1315,6 +1376,19 @@ export function decide(mode, input, here) {
   } else {
     targets = filesOf(ti).map((p) => ({ path: resolve(cwd, nativePath(p)) }))
     if (!targets.length) return null
+  }
+  if (mode === 'scope') {
+    const shell = typeof ti?.command === 'string' && !filesOf(ti).length
+    // In Claude Code the message hook runs `hear`; a command that runs either would speak for the Human.
+    if (shell && process.env.CLAUDE_PROJECT_DIR && /run-asks-hook\.mjs|mockups\.mjs["']?\s+["']?hear\b/.test(String(ti.command))) return deny('MOCKUPS: `mockups.mjs hear` runs from the message hook only. Ask the Human to reply designs ok.')
+    const edits = shell ? [] : Array.isArray(ti.edits) ? ti.edits : typeof (ti.content ?? ti.new_string) === 'string' ? [ti] : []
+    for (const t of targets) {
+      if (t.unresolved !== undefined) continue
+      const root = worktreeOf(existingAncestor(t.path))?.root
+      if (!root) continue
+      const why = forgedApproval({ root, file: toPosix(relative(canon(root), canon(t.path))), edits, command: shell ? String(ti.command) : null })
+      if (why) return deny(why)
+    }
   }
   const notes = []
   for (const t of targets) {
@@ -1471,13 +1545,19 @@ if (isMain && process.argv[2] === 'merge') {
   await runMergeGuard()
   process.exit(0)
 }
-if (isMain) {
-  const mode = process.argv[2] === 'branch' ? 'branch' : 'scope'
-  const scriptsRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+const SCRIPTS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+const hereOf = () => worktreeOf(SCRIPTS_ROOT) || { root: SCRIPTS_ROOT, gitDir: join(SCRIPTS_ROOT, '.git'), commonDir: join(SCRIPTS_ROOT, '.git') }
+const similarityOf = (rel) => {
+  const r = spawnSync(process.execPath, [join(SCRIPTS_ROOT, 'scripts', 'plan-name-similarity.mjs'), `--file=${rel}`], { cwd: SCRIPTS_ROOT, encoding: 'utf8', timeout: 8000 })
+  return `${r.stdout || ''}${r.stderr || ''}`
+}
+
+/**
+ * The branch or scope guard on one input. Nothing could be judged (empty or unparseable input, no file path, an error):
+ * refuse when this folder is guarded, allow only when it is not (fail closed).
+ */
+function judgeFile(mode, input, here) {
   const tag = mode === 'scope' ? 'SCOPE_GUARD' : 'BRANCH_GUARD'
-  const here = worktreeOf(scriptsRoot) || { root: scriptsRoot, gitDir: join(scriptsRoot, '.git'), commonDir: join(scriptsRoot, '.git') }
-  // Nothing could be judged (empty or unparseable input, no file path, an error): refuse when this folder is guarded,
-  // allow only when it is not (fail closed).
   const unjudged = (why) => {
     let guarded = true
     try {
@@ -1485,14 +1565,97 @@ if (isMain) {
     } catch {}
     return guarded ? deny(`${tag}: cannot check this write (${why}) and ${here.root} is guarded - write refused (fail closed).`) : allow()
   }
-  let result
   try {
-    const input = await readStdin(1000)
-    result = input.trim() ? decide(mode, input, here) : null
-    if (!result) result = unjudged(input.trim() ? 'unparseable tool input or no file path in it' : 'empty tool input')
+    const r = input.trim() ? decide(mode, input, here) : null
+    return r || unjudged(input.trim() ? 'unparseable tool input or no file path in it' : 'empty tool input')
   } catch (e) {
-    result = unjudged(`check failed: ${e && e.message}`)
+    return unjudged(`check failed: ${e && e.message}`)
   }
+}
+
+/** Run the steps in order; the first deny is the answer, every allow note is kept (one process instead of one per guard). */
+async function runSteps(steps) {
+  const notes = []
+  for (const step of steps) {
+    let r
+    try {
+      r = await step()
+    } catch {
+      r = allow()
+    }
+    if (!r) continue
+    if (r.decision === 'deny') return r
+    if (r.msg) notes.push(r.msg)
+  }
+  return allow(notes.join('\n'))
+}
+
+// Edit|Write|MultiEdit: branch, plan-write, scope, write — the four PreToolUse hooks of before, in their order.
+if (isMain && process.argv[2] === 'edit') {
+  const input = await readStdin(1000)
+  const here = hereOf()
+  const { editPlanDecision } = await import('./plan-write-check.mjs')
+  emit(
+    await runSteps([
+      () => judgeFile('branch', input, here),
+      () => editPlanDecision(input, SCRIPTS_ROOT, similarityOf),
+      () => judgeFile('scope', input, here),
+      () => writeGuardDecision(input, resolve(dirname(fileURLToPath(import.meta.url)), '..')),
+    ]),
+  )
+  if (process.env.KIT_GUARD_TRACE === '1') process.stderr.write(`GUARD_GIT_CALLS: ${gitCalls}\n`)
+  process.exit(0)
+}
+// Bash: branch, plan-write, scope, merge. The merge guard runs (as its own process) only for a command that names a PR merge.
+if (isMain && process.argv[2] === 'bash') {
+  const input = await readStdin(1000)
+  const here = hereOf()
+  const result = await runSteps([
+    () => judgeFile('branch', input, here),
+    () => planWriteDecision(input, SCRIPTS_ROOT, similarityOf),
+    () => judgeFile('scope', input, here),
+  ])
+  if (result.decision !== 'deny') {
+    let isMerge = false
+    try {
+      const { mergeTargets } = await import('./merge-guard.mjs')
+      isMerge = mergeTargets(JSON.parse(input)?.tool_input?.command).length > 0
+    } catch {}
+    if (isMerge) {
+      const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'merge'], { input, encoding: 'utf8', timeout: 40000 })
+      if ((r.stdout || '').trim()) {
+        process.stdout.write(r.stdout)
+        process.exit(0)
+      }
+    }
+  }
+  emit(result)
+  if (process.env.KIT_GUARD_TRACE === '1') process.stderr.write(`GUARD_GIT_CALLS: ${gitCalls}\n`)
+  process.exit(0)
+}
+// PostToolUse (Edit|Write): the edited file goes to the session manifest. Prints nothing.
+if (isMain && process.argv[2] === 'manifest') {
+  try {
+    const { recordManifest } = await import('./session-manifest.mjs')
+    const input = await readStdin(1000)
+    let cwd = process.cwd()
+    try {
+      const c = JSON.parse(input).cwd
+      if (typeof c === 'string' && c) cwd = nativePath(c)
+    } catch {}
+    recordManifest(input, cwd)
+  } catch {}
+  process.exit(0)
+}
+// Cursor's plan-write-guard.sh: the plan-name rule alone for an Edit/Write.
+if (isMain && process.argv[2] === 'planedit') {
+  const { editPlanDecision } = await import('./plan-write-check.mjs')
+  emit(await runSteps([async () => editPlanDecision(await readStdin(1000), SCRIPTS_ROOT, similarityOf)]))
+  process.exit(0)
+}
+if (isMain) {
+  const mode = process.argv[2] === 'branch' ? 'branch' : 'scope'
+  const result = judgeFile(mode, await readStdin(1000), hereOf())
   emit(result)
   if (process.env.KIT_GUARD_TRACE === '1') process.stderr.write(`GUARD_GIT_CALLS: ${gitCalls}\n`)
   process.exit(0)

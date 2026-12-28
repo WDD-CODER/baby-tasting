@@ -5,8 +5,7 @@ allowed-tools: Read, Bash
 
 # /kit-feedback — send a lesson to the kit
 
-Usually the learning step does this by itself after a graded `✗` (`docs/agent/decision-review.md`). Use the command for a
-lesson you want to send by hand.
+For a lesson that is true for every project, not tied to this product's screens, names or code.
 
 1. Write the lesson in **general terms**: what went wrong, what the workflow should do instead. No project name, no
    repository name, no file paths of this project, no code.

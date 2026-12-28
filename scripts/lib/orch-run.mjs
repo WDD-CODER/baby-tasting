@@ -4,6 +4,10 @@
  * values in, so every rule here is tested on its own.
  */
 import { parseArchImpact } from './invariants.mjs'
+import { parseCallRows } from './run-measure.mjs'
+import { DONE_WHEN_SECTION_RE } from './done-when.mjs'
+import { decisionType, needsLook } from './decision-type.mjs'
+import { closedChecks, testerSection, untestedLine } from './run-test.mjs'
 
 /** A run name: lower-case letters, digits and dashes, 1-40 characters, starting with a letter or digit. */
 export const RUN_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -96,11 +100,13 @@ export function planWithoutNotes(planText) {
   return out.join('')
 }
 
-/** The plan's `[human]` items (Goals / Done-when), verbatim without the tag, in file order. */
+/** The items only the Human closes, in file order, without the tag: every `[human]` one, and an untagged Done-when bullet. */
 export function humanItems(planText) {
   const out = []
+  let inSection = false
   for (const line of String(planText).replace(/\r\n/g, '\n').split('\n')) {
-    const m = /^\s*[-*]\s*(?:\[[ x]\]\s*)?\[human\]\s*(.+)$/i.exec(line)
+    if (/^#{1,6}\s/.test(line)) inSection = DONE_WHEN_SECTION_RE.test(line)
+    const m = /^\s*[-*]\s*(?:\[[ x]\]\s*)?\[human\]\s*(.+)$/i.exec(line) ?? (inSection ? /^[-*]\s+(?:\[[ x]\]\s+)?((?!\[).+)$/i.exec(line) : null)
     if (m) out.push(m[1].trim())
   }
   return out
@@ -155,7 +161,8 @@ export function watchLine(status, { nowMs, staleMin }) {
   // The same reason twice in a row for one plan: the run is turning in a circle whatever updatedAt says.
   const seen = new Map()
   for (const n of notes) {
-    if (!n.plan) continue
+    // The gate's own decision lines and the folder line come back at every gate and every round: never a loop.
+    if (!n.plan || /^(?:GATE|FINAL): |^the folder \S+ was installed\b/.test(String(n.text ?? ''))) continue
     const prev = seen.get(String(n.plan))
     if (prev !== undefined && prev === n.text) return { line: `STUCK: plan ${n.plan} · ${stateOf(n.plan)} · same reason twice: ${n.text}`, stuck: true }
     seen.set(String(n.plan), n.text)
@@ -188,9 +195,9 @@ export function planLines(status, { nowMs, calls = '' }) {
 
 // ---- asks: one question of one plan, one file (docs/agent/orchestrator.md "Asks") -------------------------------
 /** Kinds only the Human answers; the two hard limits are `spend` and `production`. */
-export const HUMAN_ONLY_KINDS = ['data', 'privacy', 'product', 'design', 'production', 'spend', 'decision-stale', 'db-write']
+export const HUMAN_ONLY_KINDS = ['data', 'privacy', 'product', 'production', 'spend', 'decision-stale', 'db-write']
 /** Kinds the Human or, later, the advisor answers. */
-export const OPEN_KINDS = ['scope', 'technical', 'environment', 'review']
+export const OPEN_KINDS = ['scope', 'technical', 'environment', 'review', 'design']
 export const ASK_KINDS = [...HUMAN_ONLY_KINDS, ...OPEN_KINDS]
 /** An ask id: `<NNN>-<n>` (the plan and its n-th ask in the run). */
 export const ASK_ID_RE = /^\d{3,4}-\d{1,3}$/
@@ -266,9 +273,17 @@ const shotCell = (c) => ((c.screenshots ?? []).length
  *   card's script or the browser agent, and the round) and a thumbnail link to each screenshot;
  * - first, one card per `removes:` decision of a merged plan (`removals`: { id, plan, text }), numbered before the rest;
  * - PLAN-DRIFT in its own section (the plan says X, the app has Y — no severity, not a bug);
- * - the `[ui]` cards no one checked and the plans' `[human]` items, which name no page, per plan.
+ * - the `[ui]` cards no one checked and the plans' `[human]` items, which name no page, per plan;
+ * - last, the items the tester closed (`tester`: status.json's), each with what it ran and saw: no number, nothing to do.
  */
-export function validationList(mergedPlans, removals = []) {
+export function validationList(mergedPlans, removals = [], designs = [], tester = null) {
+  const closed = closedChecks(tester)
+  const seen = (p, h) => closed.get(`${p.nnn}|${h}`)
+  const done = mergedPlans.flatMap((p) => (p.humanItems ?? []).filter((h) => seen(p, h)).map((h) => `- ${p.nnn}: ${cell(h)} — ${cell(seen(p, h))}`))
+  const list = openList(mergedPlans.map((p) => ({ ...p, humanItems: (p.humanItems ?? []).filter((h) => !seen(p, h)) })), removals, designs)
+  return done.length ? [...list, '### Closed by the tester — nothing to do', '', ...done, ''] : list
+}
+function openList(mergedPlans, removals, designs) {
   const pages = new Map()
   const drift = []
   const unchecked = []
@@ -285,12 +300,17 @@ export function validationList(mergedPlans, removals = []) {
     }
   }
   const human = mergedPlans.filter((p) => (p.humanItems ?? []).length)
-  if (!pages.size && !drift.length && !unchecked.length && !human.length && !removals.length) return ['- nothing to validate', '']
+  if (!pages.size && !drift.length && !unchecked.length && !human.length && !removals.length && !designs.length) return ['- nothing to validate', '']
   let n = 0
   const out = []
   if (removals.length) {
     out.push('### Removed behaviour — check before merging the PR', '')
-    for (const r of removals) out.push(`${++n}. ${r.plan}: ${r.id} ${cell(r.text)} — open the screen; accept: decisions: ok · keep it: ${r.id} ✗ restore`)
+    for (const r of removals) out.push(`${++n}. ${r.plan}: ${r.id} ${cell(r.text)} — open the screen; to keep it, reply: ${r.id} restore it`)
+    out.push('')
+  }
+  if (designs.length) {
+    out.push('### New, not seen before — no approved mockup; the merge waits for your answer', '')
+    for (const d of designs) out.push(`${++n}. ${d.plan}: ${d.id} ${cell(String(d.what).slice(NO_MOCKUP.length + 1))} — ${cell(d.why)}${d.seen ? ` (${d.seen.answer}${d.seen.note ? `: ${cell(d.seen.note)}` : ''})` : ''}`)
     out.push('')
   }
   for (const [page, cards] of pages) {
@@ -359,77 +379,11 @@ function flakySection(status, plans) {
   return rows.length ? ['## Flaky checks', '', ...rows, ''] : []
 }
 
-// ---- decision triage (docs/agent/decision-review.md §5) --------------------------------------------------------------
-export const TRIAGE_VERDICTS = ['accept', 'ask', 'follow-up', 'noise']
-// A decision that names one of these is never accepted by the triage agent: the Human sees it. `author` and
-// `authorship` do not match (`auth` alone is a word); `price` does. scripts/orch-state.mjs carries a mirror copy of this rule (SENSITIVE_CODE_RE).
-export const TRIAGE_SENSITIVE_RE = /\b(auth|authn|authz|authentication|authori[sz]\w*|login|password\w*|permission\w*|roles?|tokens?|sessions?|secur\w*|secrets?|encrypt\w*|schema\w*|migrat\w*|columns?|data shape|payments?|pay|prices?|pricing|money|billing|invoices?|currenc\w*|refunds?)\b/i
-
-/** `behaviour`, `seen`, `removes` — the type word a decision line starts with; `other` when it has none. */
-export function decisionType(text) {
-  const m = /^\s*(behaviour|seen|removes):/i.exec(String(text ?? ''))
-  return m ? m[1].toLowerCase() : 'other'
-}
-
-/**
- * The hard rules, applied by code to the triage agent's verdict (never trusted): returns { verdict, forced }.
- * `none` stays `none`; an `ask` stays `ask`. For the rest, a type other than behaviour/seen (a `removes` type) and a
- * sensitive word turn the verdict into `ask` (forced `type` / `keyword`); a `seen:` accept becomes `follow-up` (forced
- * `seen`); an accept with a confidence below 70 or none becomes `ask` (forced `confidence`). A `follow-up` or `noise`
- * keeps its verdict unless the type or keyword rule fires: it hides nothing the Human must see.
- */
-export function triageForce({ type, text, verdict, confidence }) {
-  if (!TRIAGE_VERDICTS.includes(verdict)) return { verdict: 'none', forced: null }
-  if (verdict === 'ask') return { verdict: 'ask', forced: null }
-  const t = String(type ?? decisionType(text)).toLowerCase()
-  if (t !== 'behaviour' && t !== 'seen') return { verdict: 'ask', forced: 'type' }
-  if (TRIAGE_SENSITIVE_RE.test(String(text ?? ''))) return { verdict: 'ask', forced: 'keyword' }
-  if (verdict === 'accept' && t === 'seen') return { verdict: 'follow-up', forced: 'seen' }
-  const c = confidence === null || confidence === undefined || confidence === '' ? NaN : Number(confidence)
-  if (verdict === 'accept' && !(c >= 70)) return { verdict: 'ask', forced: 'confidence' }
-  return { verdict, forced: null }
-}
+// ---- the decisions of a run (docs/agent/decision-review.md) -----------------------------------------------------------
+// Their rules (what a line removes, what is shown first) are in lib/decision-type.mjs, which loads nothing.
+export { decisionType, needsLook }
 
 const idNum = (d) => Number(String(d.id).replace(/\D/g, '')) || 0
-/**
- * What the Human is shown for the run's decisions, from each decision's `verdict` / `forced` / `kind` / `confidence`.
- * Returns { ask, askMore, accepted, followUps, noise, none, collapsed, line }: `ask` is at most `maxAsk` items in this
- * order — forced `type`, forced `keyword`, the agent's own asks by confidence (high first), forced `confidence`, then
- * id — and `askMore` is the rest. In `filter` mode a non-ask item whose kind has at least `minGraded` graded rows and
- * at least `minAgreement` agreement goes to `collapsed` (never an ask, never `none`); in `shadow` and `off` nothing is
- * collapsed, and in `off` every item is `none`.
- */
-export function triageView({ decisions, mode = 'shadow', stats = null, minAgreement = 0.9, minGraded = 20, maxAsk = 10 }) {
-  const items = (Array.isArray(decisions) ? decisions : []).map((d) => ({ ...d, verdict: mode === 'off' || !TRIAGE_VERDICTS.includes(d.verdict) ? 'none' : d.verdict }))
-  const rank = (d) => (d.forced === 'type' ? 0 : d.forced === 'keyword' ? 1 : d.forced === 'confidence' ? 3 : 2)
-  const asks = items.filter((d) => d.verdict === 'ask').sort((a, b) => rank(a) - rank(b) || (rank(a) === 2 ? (Number(b.confidence) || 0) - (Number(a.confidence) || 0) : 0) || idNum(a) - idNum(b))
-  const calibrated = (d) => {
-    if (mode !== 'filter' || !d.kind || d.kind === '-') return false
-    const k = stats?.kinds?.[d.kind]
-    return !!k && k.graded >= minGraded && k.agreement !== null && k.agreement >= minAgreement
-  }
-  const rest = (verdict) => items.filter((d) => d.verdict === verdict)
-  const collapsed = [...rest('accept'), ...rest('follow-up'), ...rest('noise')].filter(calibrated)
-  const shown = (verdict) => rest(verdict).filter((d) => !collapsed.includes(d))
-  const all = stats?.all
-  const pct = all && all.graded > 0 && all.agreement !== null ? `${Math.round(all.agreement * 100)}%` : 'n/a (first run)'
-  const view = { ask: asks.slice(0, maxAsk), askMore: asks.slice(maxAsk), accepted: shown('accept'), followUps: shown('follow-up'), noise: shown('noise'), none: rest('none'), collapsed }
-  return { ...view, line: `triage: ${mode} · agreement (last ${all?.last ?? 50}): ${pct} · collapsed: ${collapsed.length} · ask: ${asks.length} · follow-ups: ${rest('follow-up').length}` }
-}
-
-/**
- * The decisions the run's command shows the Human for grading: this launch's, and every earlier launch's that has no
- * grade row for this run yet (a launch that stopped before the Human graded, or never reached its report). Without the
- * second part a relaunch printed `ask: 0` while status.json held the ungraded decisions of the launch before.
- */
-export function decisionsInView(decisions, { attempt = 1, run = '', gradeRows = [] } = {}) {
-  const graded = new Set((Array.isArray(gradeRows) ? gradeRows : []).filter((g) => g && g.run === run).map((g) => String(g.id)))
-  return (Array.isArray(decisions) ? decisions : []).filter((d) => {
-    const a = d.attempt ?? 1
-    return a === attempt || (a < attempt && !graded.has(String(d.id)))
-  })
-}
-
 /**
  * A plan file both sides changed, merged for a rerun: `theirs` (the run branch's text — a later Planner, readiness or
  * plan-close edit) is the base; every Atomic Sub-task id ticked `[x]` in `ours` (the plan branch: the builder's work) is
@@ -468,37 +422,19 @@ export function mergePlanFile({ ours, theirs }) {
   return out.join(nl)
 }
 
-const short = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s))
-function decisionsSection(decisions, triage) {
-  const list = Array.isArray(decisions) ? decisions : []
+function decisionsSection(decisions) {
+  const list = [...(Array.isArray(decisions) ? decisions : [])].sort((a, b) => idNum(a) - idNum(b))
   if (!list.length) return ['## Decisions', '', '- none', '']
-  const view = triageView({ decisions: list, ...triage })
-  const full = (d) => {
-    const out = [`- ${d.id} · ${d.plan} · ${d.verdict}${d.forced ? ` (rule: ${d.forced})` : ''}${d.kind && d.kind !== '-' ? ` · ${d.kind}` : ''} · ${d.text}`]
-    if (d.rec) out.push(`  recommend: ${d.rec}${d.why ? ` — why: ${d.why}` : ''}`)
-    else if (d.why) out.push(`  why: ${d.why}`)
-    for (const a of d.alsoFrom ?? []) out.push(`  also: ${a.text} (${a.role ?? 'agent'}, round ${a.round ?? 0})`)
-    return out
-  }
-  const lines = (d) => (view.collapsed.includes(d) ? [`- ${d.id} · ${d.plan} · ${d.verdict} · ${d.kind} · ${short(d.text, 100)} (collapsed: the kind agrees with the Human)`] : full(d))
-  const block = (title, items, fn = lines) => (items.length ? [`### ${title}`, '', ...items.flatMap(fn), ''] : [])
-  const byId = (a, b) => idNum(a) - idNum(b)
-  const inFilter = (verdict) => [...view[verdict === 'accept' ? 'accepted' : verdict === 'follow-up' ? 'followUps' : 'noise'], ...view.collapsed.filter((d) => d.verdict === verdict)].sort(byId)
-  return [
-    '## Decisions', '', view.line, '',
-    ...block('To grade', [...view.ask, ...view.askMore], full),
-    ...block('Accepted by triage', inFilter('accept')),
-    ...block('Follow-ups', inFilter('follow-up')),
-    ...block('Noise', inFilter('noise')),
-    ...block('Not triaged', view.none, full),
-  ]
+  const full = (d) => [`- ${d.id} · ${d.plan} · ${d.text}`, ...(d.alsoFrom ?? []).map((a) => `  also: ${a.text} (${a.role ?? 'agent'}, round ${a.round ?? 0})`)]
+  const block = (title, items) => (items.length ? [`### ${title}`, '', ...items.flatMap(full), ''] : [])
+  return ['## Decisions', '', ...block('Look at these first', list.filter(needsLook)), ...block('The rest', list.filter((d) => !needsLook(d)))]
 }
 
 // The `removes:` decisions of the merged plans, in id order: a card each at the top of the Human's list. They come from the
-// decision records (one store); a removal that triage filed as a repeat of another decision (`noise`) is not shown twice.
+// decision records (one store).
 function removalsOf(decisions, mergedSet) {
   return (Array.isArray(decisions) ? decisions : [])
-    .filter((d) => decisionType(d.text) === 'removes' && mergedSet.has(d.plan) && !/^duplicate of /.test(String(d.why ?? '')))
+    .filter((d) => decisionType(d.text) === 'removes' && mergedSet.has(d.plan))
     .sort((a, b) => idNum(a) - idNum(b))
 }
 
@@ -529,25 +465,8 @@ export function failingLines(tail, { max = 5, last = 3 } = {}) {
   return picked.length ? picked : lines.slice(-last)
 }
 
-/** calls.csv text → rows { plan, stage, model, seconds, exit } (a quoted cell may hold commas). */
-export function parseCalls(text) {
-  const rows = []
-  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n').slice(1).filter(Boolean)
-  for (const line of lines) {
-    const cells = []
-    let cur = ''
-    let q = false
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i]
-      if (q) { if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++ } else if (ch === '"') q = false; else cur += ch }
-      else if (ch === '"') q = true
-      else if (ch === ',') { cells.push(cur); cur = '' } else cur += ch
-    }
-    cells.push(cur)
-    rows.push({ plan: cells[0], stage: cells[1] ?? '', model: cells[2] ?? '', seconds: Number(cells[3]) || 0, exit: cells[6] ?? '' })
-  }
-  return rows
-}
+/** calls.csv text → rows { plan, stage, model, seconds, input, output, exit } (a quoted cell may hold commas): lib/run-measure.mjs. */
+export const parseCalls = parseCallRows
 const END_STATES = new Set(['merged', 'skipped', 'left-run', 'done'])
 const minutesBetween = (a, b) => Math.max(0, (Date.parse(b) - Date.parse(a)) / 60000)
 const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null }
@@ -599,7 +518,7 @@ export function scorecard({ status, calls = '', asks = 0, finishedAt = null }) {
   return { lines, data: { wall, perState, passes, left, saved, asks } }
 }
 
-export function formatReport({ status, merged, mainShaNow, finishedAt, runBranch, mainBranch, mainChangedFiles = null, appErrors = null, decisions = null, triage = {}, learning = null, score = null }) {
+export function formatReport({ status, merged, mainShaNow, finishedAt, runBranch, mainBranch, mainChangedFiles = null, appErrors = null, decisions = null, trend = null, score = null }) {
   const plans = Object.values(status.plans ?? {}).sort((a, b) => (a.nnn < b.nnn ? -1 : 1))
   const mergedSet = new Map(merged.map((m) => [m.nnn, m]))
   const parked = plans.filter((p) => !mergedSet.has(p.nnn) && ['parked', 'left-run', 'skipped'].includes(p.state))
@@ -611,6 +530,7 @@ export function formatReport({ status, merged, mainShaNow, finishedAt, runBranch
     `Run branch: \`${runBranch}\` (from \`origin/${mainBranch}\` at ${String(status.mainShaAtStart ?? '').slice(0, 7)}) · started ${status.startedAt ?? '?'} · finished ${finishedAt}`,
     `Result: ${merged.length} merged, ${parked.length} parked, skipped or left out, ${plans.length} in the run (counted from git and status.json).`,
     `\`${mainBranch}\` untouched: ${untouched ? 'yes' : 'NO'}${adminNote} — origin/${mainBranch} is ${String(mainShaNow).slice(0, 7)}.`,
+    untestedLine(status.tester) ?? '',
     status.stopReason ? `Stopped: ${status.stopReason}` : '',
     // Every stop of every attempt (orch-state.mjs stop appends to stops[]): a later attempt never hides an earlier cause.
     ...(Array.isArray(status.stops) && status.stops.length ? ['', '## Stops', '', ...status.stops.map((st) => `- attempt ${st.attempt ?? '?'} · ${st.at ?? '?'} · ${st.reason}`), ''] : []),
@@ -629,9 +549,10 @@ export function formatReport({ status, merged, mainShaNow, finishedAt, runBranch
     }),
     '',
     ...(score?.lines?.length ? ['## Scorecard', '', ...score.lines, ''] : []),
+    ...testerSection(status.tester),
     ...flakySection(status, plans),
     ...appErrorsSection(appErrors),
-    ...decisionsSection(decisions ?? status.decisions, triage),
+    ...decisionsSection(decisions ?? status.decisions),
     '## Run notes',
     '',
     ...((status.notes ?? []).length ? status.notes.map((n) => `- ${n.plan ? `${n.plan}: ` : ''}${n.text}`) : ['- none']),
@@ -642,7 +563,7 @@ export function formatReport({ status, merged, mainShaNow, finishedAt, runBranch
     '',
     '## What only the Human can do',
     '',
-    ...validationList(plans.filter((p) => mergedSet.has(p.nnn)), removalsOf(decisions ?? status.decisions, mergedSet)),
+    ...validationList(plans.filter((p) => mergedSet.has(p.nnn)), removalsOf(decisions ?? status.decisions, mergedSet), designCardsOf(status), status.tester),
     ...parked.map((p) => `- Decide on ${p.nnn}: ${p.reason ?? p.state}`),
     `- Review and merge the run branch (PowerShell, one line each):`,
     '',
@@ -651,34 +572,16 @@ export function formatReport({ status, merged, mainShaNow, finishedAt, runBranch
     `gh pr create --base ${mainBranch} --head ${runBranch} --title "Orchestrator run ${status.run}" --body-file .claude\\orchestrator-runs\\${status.run}.md`,
     '```',
     '',
-    // What the run taught the next one : the character budget, then the trend line — always the last line.
-    ...(learning?.budget ? [learning.budget, ''] : []),
-    ...(learning?.trend ? [learning.trend, ''] : []),
+    // The trend over the last runs is always the last line.
+    ...(trend ? [trend, ''] : []),
   ]
   return lines.filter((l, i) => !(l === '' && lines[i - 1] === '')).join('\n')
 }
 
-// ---- lessons, run log and trend  ------------------------------------------------------------------------------
-// Everything here is derived from status.json and the Human's graded replies by code: no model call.
+// ---- the kit lessons, the run log and its trend: from status.json by code, no model call ------------------------------
 
-/** The lesson roles of the orchestrator (docs/brain/agent-lessons/<role>.md); `planner` is read by /plan, not injected. */
+/** The roles that read a kit lessons file (docs/agent/kit-lessons/<role>.md); `planner` is read by /plan, not injected. */
 export const INJECTED_ROLES = ['readiness', 'builder', 'gate', 'check-plan', 'check-bugs', 'check-rules', 'security', 'verify', 'ui']
-const FINDER_ROLES = ['check-plan', 'check-bugs', 'check-rules', 'security']
-/** What kind of command failed the final gate: test, lint, build, manifest, or none (a ciMirror command and anything unknown). */
-export function finalGateKind(command) {
-  const c = String(command ?? '').trim()
-  if (/^node scripts\/kit-manifest-check\.mjs\b/.test(c)) return 'manifest'
-  const m = /^(?:npm|pnpm|yarn) (?:run )?([\w:-]+)/.exec(c)
-  const name = m ? m[1] : /^node --test\b/.test(c) ? 'test' : ''
-  return /^test(?::|$)/.test(name) ? 'test' : /^lint(?::|$)/.test(name) ? 'lint' : /^build(?::|$)/.test(name) ? 'build' : 'none'
-}
-/**
- * The roles that could have caught a final-gate failure, by the kind of the failing command. `security` never receives one.
- * A finder that did not run on the blamed plan gets nothing.
- */
-export const FINAL_GATE_ROLES = { test: ['check-bugs', 'check-plan'], lint: ['check-rules'], build: ['check-bugs'], manifest: ['readiness'], ciMirror: [], none: [] }
-/** The `agent-rules.md` section each role reads (the builder reads its own file). */
-export const RULES_GROUP = { readiness: 'readiness', ui: 'ui', 'check-plan': 'checkers', 'check-bugs': 'checkers', 'check-rules': 'checkers', verify: 'checkers' }
 
 /** What kind of reason parked a plan: environment, agent-call-limit, same-reason-twice, fix-rounds, plan-info, error, not-started, other. */
 export function reasonKind(reason) {
@@ -694,139 +597,44 @@ export function reasonKind(reason) {
 }
 
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s))
-
-// Lesson lines are built from fixed templates and enumerated values (a rule name, a file kind, a count, a command of an
-// allowed shape). Free text that a model or the repo produced (a finding's reasoning, a question, a card title, a park
-// reason, a tail) is never copied into a line the next run's agents read: a lesson is data, not an instruction.
-/** A rule name as a short tag: only letters, digits and `. : / _ -`, 40 characters at most; anything else is dropped. */
-export function ruleTag(s) {
-  const t = String(s ?? '').replace(/[^A-Za-z0-9 ._:/-]/g, ' ').replace(/\s+/g, ' ').trim()
-  // a category of up to three words, optionally `: ` and up to four more — a rule name, never a sentence
-  return t.length <= 40 && /^[\w./-]+(?: [\w./-]+){0,2}(?:: [\w./-]+(?: [\w./-]+){0,3})?$/.test(t) ? t : 'other rule'
-}
-/** A check command of an allowed shape (`npm run <script>`, `node tools|scripts/<file> <safe args>`), else a generic name. */
-export function commandTag(s) {
-  const c = String(s ?? '').trim()
-  return /^(?:npm|pnpm) run [\w:-]{1,40}$/.test(c) || /^node (?:tools|scripts)\/[\w./-]{1,60}(?: [\w./=:,@+-]{1,40}){0,3}$/.test(c) ? c : 'a check command'
-}
-const stepTag = (s) => (/^round \d{1,2}$/.test(String(s ?? '').trim()) ? String(s).trim() : 'a step')
-
-// The stored cause of a fix round (plans[N].causeFacts, written by orch-state.mjs from facts the code produced: the failing
-// command, a finding id, a path of the branch diff, an INV-n id of docs/brain/invariants.md) as lesson lines for the builder.
-// No stored fact, no line: a cause that names nothing the reader could look at is not written.
-// Only the shapes the code itself makes reach a lesson line, so an agent-written id or path cannot carry words to the
-// next builder. Ids: gate-N, scope-N, ui-N, merge-N (the run makes them) and <role>-N for a finder role
-// (check-plan-N, check-bugs-N, check-rules-N, security-N; the RULES_GROUP roles too). Paths: at most six segments of at
-// most 40 characters each, no `.` or `..` segment (six keeps most app paths, e.g. src/app/pages/x/x.component.ts).
-const ID_ROLES = [...new Set(['gate', 'scope', 'ui', 'merge', 'security', ...Object.keys(RULES_GROUP)])]
-const SAFE_ID = new RegExp(`^(?:${ID_ROLES.map((r) => r.replace(/[-]/g, '\\-')).join('|')})-\\d{1,3}$`)
-const SAFE_PATH = { test: (p) => {
-  const parts = String(p).split('/')
-  return parts.length <= 6 && parts.every((s) => /^[\w@.+-]{1,40}$/.test(s) && s !== '.' && s !== '..')
-} }
-export const safeLessonId = (id) => SAFE_ID.test(String(id ?? ''))
-export const safeLessonPath = (p) => SAFE_PATH.test(String(p ?? ''))
-function causeLessons(cause, fact) {
-  const m = /^round \d+:\s*(.*)$/.exec(String(cause))
-  const why = (m ? m[1] : String(cause)).trim()
-  if (/^checker:/.test(why)) {
-    const items = (fact?.findings ?? []).filter((f) => SAFE_ID.test(String(f?.id ?? ''))).map((f) =>
-      `fix round caused by: finding ${f.id}${/^INV-\d+$/.test(String(f.inv ?? '')) ? ` (rule ${f.inv})` : ''}${SAFE_PATH.test(String(f.file ?? '')) ? ` in ${f.file}` : ''}`)
-    return [...new Set(items)]
-  }
-  if (/^gate/.test(why)) {
-    const cmd = fact?.cmd ?? why.replace(/^gate[^:]*:\s*/, '').split(', ')[0]
-    const kind = finalGateKind(cmd) !== 'none' ? finalGateKind(cmd) : commandTag(cmd) !== 'a check command' ? commandTag(cmd) : null
-    return kind ? [`fix round caused by: ${kind} failed${SAFE_PATH.test(String(fact?.file ?? '')) ? ` at ${fact.file}` : ''}`] : []
-  }
-  if (/^ui/.test(why)) return ['fix round caused by: a [ui] card failed']
-  if (/^merge/.test(why)) return ['fix round caused by: the merge into the run branch']
-  return []
-}
-// A miss is one enumerated kind (a [ui] card); anything else names nothing and gives no line. A gate event is one of two
-// kinds with a command of an allowed shape.
-const missTag = (s) => (/^ui:/.test(String(s)) ? 'a [ui] card failed after the checkers passed' : null)
-const gateEventTag = (s) => {
-  const m = /^(timed out|env-fail rerun):\s*(.*)$/.exec(String(s))
-  return m && commandTag(m[2]) !== 'a check command' ? `${m[1]}: ${commandTag(m[2])}` : null
-}
-// The code-written start (or fixed ending) of a park reason: the literals of the run's `park()` calls. The model or check
-// text after it is never read; a reason that matches none gives no line.
-const PARK_LABELS = [[/^same reason twice/, 'same reason twice'], [/^agent-call limit/, 'agent-call limit'], [/^no progress/, 'no progress'], [/^replan needed/, 'replan needed'],
-  [/^hand-off file/, 'hand-off file'], [/^worktree/, 'worktree'], [/^UI environment blocked/, 'UI environment blocked'], [/^environment/, 'environment'],
-  [/\(fix rounds used: \d+ of \d+\) — needs the Human$/, 'needs the Human']]
-export const parkLabel = (reason) => PARK_LABELS.find(([re]) => re.test(String(reason ?? '').trim()))?.[1] ?? null
-
 /**
- * The lesson lines a run's status.json gives, one per fact: [{ role, text, has? }]. `role` is a lesson role
- * (docs/brain/agent-lessons/<role>.md); `has` (a RegExp) is the dedupe key when the text carries counts. Facts:
- * fix-round causes, escalations and parked plans (builder); candidates the verifier refuted and misses the final gate or
- * a UI card found after clean checkers (every finder that ran on the plan); low-confidence keeps that later mattered and
- * refuted problems that came back (verify); plans parked on the environment after readiness called them ready
- * (readiness); gate timeouts and re-run env-fails (gate); cards that failed after they had passed (ui); questions
- * readiness had to ask and cards that drifted from the app (planner).
+ * Gives every self-decided entry an id `S<n>` in place (entries that have one keep it; the others are numbered on
+ * from the highest, in order), so the list of decisions can name it. Returns the list.
  */
-export function lessonFacts(status) {
-  const out = []
-  const add = (role, text, has) => out.push({ role, text, ...(has ? { has } : {}) })
-  const plans = Object.values(status?.plans ?? {}).sort((a, b) => (String(a.nnn) < String(b.nnn) ? -1 : 1))
-  for (const p of plans) {
-    for (const c of p.roundCauses ?? []) {
-      const round = Number(/^round (\d+)/.exec(String(c))?.[1])
-      for (const t of causeLessons(c, (p.causeFacts ?? []).find((f) => f.round === round))) add('builder', t)
-    }
-    for (const e of p.escalations ?? []) if (stepTag(e.step) !== 'a step' && commandTag(e.check) !== 'a check command') add('builder', `escalated to the judgment tier at ${stepTag(e.step)}: ${commandTag(e.check)}`)
-    if (['parked', 'left-run'].includes(p.state) && parkLabel(p.reason)) add('builder', `parked: ${parkLabel(p.reason)}`)
-    if (p.ready === true && p.state === 'parked' && reasonKind(p.reason) === 'environment') add('readiness', 'parked on environment after ready')
-    for (const [role, v] of Object.entries(p.verify?.byRole ?? {})) {
-      const rules = (v.rules ?? []).filter(Boolean).map(ruleTag).filter((r) => r !== 'other rule')
-      if (FINDER_ROLES.includes(role) && v.refuted > 0 && rules.length) add(role, `${v.refuted} of ${v.candidates} candidates refuted: ${rules.join(', ')}`, new RegExp(`^\\d+ of \\d+ candidates refuted: ${esc(rules.join(', '))}$`))
-    }
-    const ran = FINDER_ROLES.filter((r) => Object.keys(p.models ?? {}).includes(`orch-${r}`))
-    // A final-gate failure is a miss of the roles its command kind names, never of every finder: the stored result
-    // (status.finalGate: the failing command and the blamed plans) decides, a legacy `final gate failed: <cmd>` miss only
-    // when no result is stored, and nothing at all once the gate has passed.
-    const fg = status?.finalGate
-    const legacy = (p.misses ?? []).filter((m) => /^final gate/.test(String(m))).map((m) => String(m).replace(/^final gate (?:failed|could not run):?\s*/, ''))
-    const gateCmds = fg ? (fg.ok === false && (fg.blamed ?? []).map(String).includes(String(p.nnn)) ? [fg.command] : []) : legacy
-    if (gateCmds.length) {
-      const kind = finalGateKind(gateCmds[0])
-      const file = fg && SAFE_PATH.test(String(fg.file ?? '')) ? fg.file : ''
-      const detail = kind === 'none' ? '' : ` (${kind}${file ? `: ${file}` : ''})`
-      for (const r of FINAL_GATE_ROLES[kind] ?? []) if (r === 'readiness' || ran.includes(r)) add(r, `missed: the final gate failed${detail}`)
-    }
-    for (const what of [...new Set((p.misses ?? []).filter((m) => !/^final gate/.test(String(m))).map(missTag).filter(Boolean))]) for (const r of ran) add(r, `missed: ${what}`)
-    const lateLow = (p.verify?.lateLow ?? []).map(ruleTag).filter((r) => r !== 'other rule')
-    if (lateLow.length) add('verify', `kept with a confidence below the keep threshold, then caused a fix round: ${lateLow.join(', ')}`)
-    const reappeared = (p.verify?.reappeared ?? []).map(ruleTag).filter((r) => r !== 'other rule')
-    if (reappeared.length) add('verify', `refuted, but the problem reappeared in a later round: ${reappeared.join(', ')}`)
-    for (const ev of p.gateEvents ?? []) {
-      const t = gateEventTag(ev)
-      if (t) add('gate', t)
-    }
-    if ((p.uiCards ?? []).some((c) => c.regressed)) add('ui', 'a [ui] card failed after it had passed')
-    // No asked-about line: the readiness question is the agent's text and the code has no kind for it.
-    if ((p.uiCards ?? []).some((c) => c.status === 'plan-drift')) add('planner', `plan ${p.nnn} drifted from its [ui] card`)
-  }
-  return out
+/** Marks the entry of a visible change no approved mockup covers: the Human answers it before the run's merge. */
+export const NO_MOCKUP = '[no-mockup]'
+/** The run's design cards: [{ id, plan, what, why, seen? }]; `open` ones have no `ok` yet (a failed one is open until it is fixed). */
+export function designCardsOf(status, { open = false } = {}) {
+  const list = (Array.isArray(status?.selfDecided) ? status.selfDecided : []).filter((d) => d?.kind === 'design' && String(d.what).startsWith(NO_MOCKUP))
+  return open ? list.filter((d) => d.seen?.answer !== 'ok') : list
+}
+export function numberSelfDecided(list) {
+  if (!Array.isArray(list)) return []
+  let next = Math.max(0, ...list.map((d) => Number(/^S(\d+)$/.exec(String(d?.id ?? ''))?.[1] ?? 0))) + 1
+  for (const d of list) if (d && typeof d === 'object' && !/^S\d+$/.test(String(d.id ?? ''))) d.id = `S${next++}`
+  return list
 }
 
 // ---- the run log (docs/brain/run-log.md) -----------------------------------------------------------------------------------
-export const RUN_LOG_COLUMNS = ['Date', 'Run', 'Plans', 'Merged', 'Parked', 'Parked reasons', 'Fix rounds', 'Escalations', 'Gate fails', 'Final gate', '✗', 'Checker misses', '✗ per plan']
+export const RUN_LOG_COLUMNS = ['Date', 'Run', 'Plans', 'Merged', 'Parked', 'Parked reasons', 'Fix rounds', 'Escalations', 'Gate fails', 'Final gate', '✗', 'Checker misses', '✗ per plan', 'Merged plans', 'Caused by']
 export const RUN_LOG_KEEP = 20
-const ROW_KEYS = ['date', 'run', 'plans', 'merged', 'parked', 'reasons', 'fixRounds', 'escalations', 'gateFails', 'finalGate', 'x', 'misses', 'perPlan']
+const ROW_KEYS = ['date', 'run', 'plans', 'merged', 'parked', 'reasons', 'fixRounds', 'escalations', 'gateFails', 'finalGate', 'x', 'misses', 'perPlan', 'mergedPlans', 'causedBy']
+// The last two columns came later: a row written before them has the first 13 and reads them as `-`.
+const OLD_ROW_KEYS = 13
 export const RUN_LOG_INTRO = [
   '# Run log', '',
-  'One row per orchestrator run, written by `node scripts/orch-state.mjs finish` from the run\'s `status.json` — never by hand. The `✗` columns of a run are filled by the next `finish`, from `decision-log.md`; the newest run\'s stay `-` until then. The table keeps the 20 newest rows; older ones are rolled into one `Earlier (N runs): …` line above it.',
+  'One row per orchestrator run, written by `node scripts/orch-state.mjs finish` from the run\'s `status.json` — never by hand. The `✗` columns of a run are filled by the next `finish`, from the `Caused-by:` lines of later merged fix plans (`Caused by`: one Checker miss for the run whose `Merged plans` holds the cause); the newest run\'s stay `-` until then. The table keeps the 20 newest rows; older ones are rolled into one `Earlier (N runs): …` line above it.',
 ]
 
 const planList = (s) => String(s ?? '').split(',').map((x) => x.trim()).filter((x) => /^\d+$/.test(x)).map(Number)
 const num = (s) => (/^-?\d+(\.\d+)?$/.test(String(s).trim()) ? Number(s) : null)
 const rate = (n, d) => (d > 0 ? Number((n / d).toFixed(2)) : null)
 
-/** One run-log row from status.json: counts only, the `✗` columns are `-` until a later `finish` fills them. */
-export function runLogRow({ status, merged = [], finalGate = 'none', date }) {
+/**
+ * One run-log row from status.json: counts only, the `✗` columns are `-` until a later `finish` fills them. `causes` are
+ * the plan numbers the run's merged fix plans name in `Caused-by:` (scripts/lib/caused-by.mjs).
+ */
+export function runLogRow({ status, merged = [], finalGate = 'none', date, causes = [] }) {
   const plans = Object.values(status?.plans ?? {})
   const mergedSet = new Set(merged.map((m) => String(m.nnn)))
   const parked = plans.filter((p) => !mergedSet.has(String(p.nnn)) && ['parked', 'left-run'].includes(p.state))
@@ -837,6 +645,7 @@ export function runLogRow({ status, merged = [], finalGate = 'none', date }) {
     fixRounds: String(sum((p) => p.round ?? 0)), escalations: String(sum((p) => (p.escalations ?? []).length)),
     gateFails: String(sum((p) => (p.roundCauses ?? []).filter((c) => /^round \d+:\s*gate/.test(c)).length)),
     finalGate: ((g) => (g === 'ok' || g === 'failed' ? g : '-'))(status?.finalGate ? (status.finalGate.ok ? 'ok' : 'failed') : finalGate), x: '-', misses: '-', perPlan: '-',
+    mergedPlans: [...mergedSet].sort().join(',') || '-', causedBy: [...new Set(causes.map(String).filter((c) => /^\d+$/.test(c)))].join(',') || '-',
   }
 }
 
@@ -853,8 +662,8 @@ export function parseRunLog(text) {
   const earliers = above.filter((l) => /^Earlier \(\d+ runs?\):/.test(l))
   const runsIn = (l) => Number(/^Earlier \((\d+)/.exec(l)[1])
   const earlier = earliers.reduce((best, l) => (best === null || runsIn(l) > runsIn(best) ? l : best), null)
-  const all = (head < 0 ? [] : lines.slice(head + 2)).filter((l) => /^\|/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim())).filter((c) => c.length >= ROW_KEYS.length)
-    .map((c) => Object.fromEntries(ROW_KEYS.map((k, i) => [k, c[i]])))
+  const all = (head < 0 ? [] : lines.slice(head + 2)).filter((l) => /^\|/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim())).filter((c) => c.length >= OLD_ROW_KEYS)
+    .map((c) => Object.fromEntries(ROW_KEYS.map((k, i) => [k, c[i] ?? '-'])))
   const filled = (r) => ROW_KEYS.filter((k) => r[k] && r[k] !== '-').length
   const rows = []
   const at = new Map()
@@ -888,39 +697,38 @@ export function earlierLine(previous, rolled) {
   return `Earlier (${t.runs} runs): ${SUM_LABELS.map(([k, label]) => `${label} ${t[k]}`).join(' · ')} — per run: plans ${avg(t.plans)} · parked ${avg(t.parked)} · fix rounds ${avg(t.fixRounds)} · ✗ per plan ${t.plans ? Number((t.x / t.plans).toFixed(2)) : '-'}`
 }
 
-/** A decision-log.md table as rows { date, plan, miss }. */
-export function parseDecisionRows(text) {
-  return String(text ?? '').split(/\r?\n/).filter((l) => /^\|/.test(l) && !/^\|\s*(Date|-)/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()))
-    .filter((c) => c.length >= 7 && c[3] === '✗').map((c) => ({ date: c[0], plan: c[1], miss: c[6] }))
-}
-
 /**
  * Fills the `✗`, `Checker misses` and `✗ per plan` columns of every row except `keep` (the run just logged) from the
- * decision log: a log row belongs to the latest run row, dated no later than the log row, whose plan list holds its plan.
+ * later fix plans: each plan a row's `Caused by` names is a ✗, and a Checker miss, of the latest earlier-or-same-day run
+ * whose `Merged plans` (an old row: its `Plans`) holds the cause. A count already in the row never goes down: rows written
+ * while the Human graded decisions hold misses no fix plan names.
  */
-export function fillGrades(rows, decisionRows, { keep = null } = {}) {
+export function fillMisses(rows, { keep = null } = {}) {
+  const all = rows.flatMap((r) => planList(r.causedBy).map((n) => ({ date: r.date, plan: String(n), from: r.run })))
   const owner = new Map()
-  for (const d of decisionRows) {
+  for (const d of all) {
     const n = Number(String(d.plan).replace(/\D/g, ''))
+    const holds = (r) => planList(r.mergedPlans && r.mergedPlans !== '-' ? r.mergedPlans : r.plans).includes(n)
     let best = -1
     rows.forEach((r, i) => {
-      if (r.run !== keep && planList(r.plans).includes(n) && String(r.date) <= String(d.date) && (best < 0 || String(r.date) >= String(rows[best].date))) best = i
+      if (r.run !== keep && r.run !== d.from && holds(r) && String(r.date) <= String(d.date) && (best < 0 || String(r.date) >= String(rows[best].date))) best = i
     })
     if (best >= 0) owner.set(d, best)
   }
   return rows.map((r, i) => {
     if (r.run === keep) return r
-    const mine = decisionRows.filter((d) => owner.get(d) === i)
+    const mine = all.filter((d) => owner.get(d) === i)
     const n = planList(r.plans).length
-    return { ...r, x: String(mine.length), misses: String(mine.filter((d) => d.miss === 'yes').length), perPlan: n ? String(rate(mine.length, n)) : '-' }
+    const x = Math.max(mine.length, num(r.x) ?? 0)
+    return { ...r, x: String(x), misses: String(Math.max(mine.length, num(r.misses) ?? 0)), perPlan: n ? String(rate(x, n)) : '-' }
   })
 }
 
-/** The run-log text after adding `row` (a run logged twice is replaced), filling earlier rows' grades and rolling past 20 rows. */
-export function updateRunLog(text, row, decisionRows) {
+/** The run-log text after adding `row` (a run logged twice is replaced), filling earlier rows' misses and rolling past 20 rows. */
+export function updateRunLog(text, row) {
   const { pre, earlier, rows } = parseRunLog(text)
   const next = [...rows.filter((r) => r.run !== row.run), row]
-  const filled = fillGrades(next, decisionRows, { keep: row.run })
+  const filled = fillMisses(next, { keep: row.run })
   const rolled = filled.slice(0, Math.max(0, filled.length - RUN_LOG_KEEP))
   const kept = filled.slice(rolled.length)
   const earlierText = earlierLine(earlier, rolled)
@@ -938,31 +746,4 @@ export function trendOf(rows, { last = 3 } = {}) {
   const tail = points.slice(-last)
   const show = (f, fmt = (v) => v) => tail.map((p) => (f(p) === null || f(p) === undefined ? '-' : fmt(f(p)))).join(' → ')
   return { points, line: `Trend (last ${tail.length} runs): ✗ per plan ${show((p) => p.x)} · fix rounds per plan ${show((p) => p.fix)} · parked ${show((p) => p.parked)}` }
-}
-
-// ---- what the next run injects (the character budget) ------------------------------------------------------------------
-/** "3.1k" for 3100, "820" for 820. */
-export const kChars = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
-
-/**
- * The blocks the next run injects — LESSONS per role, RULES per group, RECENT_RUNS — with their size in characters (the JSON
- * array as the task shows it) and the total. `roles` counts the roles that receive at least one non-empty block.
- */
-export function contextBudget({ lessons = {}, rules = {}, recent = [] }) {
-  const blocks = []
-  const roles = new Set()
-  for (const [role, lines] of Object.entries(lessons)) if (INJECTED_ROLES.includes(role) && lines.length) {
-    blocks.push({ name: `LESSONS ${role}`, chars: JSON.stringify(lines).length })
-    roles.add(role)
-  }
-  for (const [group, lines] of Object.entries(rules)) if (lines.length) {
-    blocks.push({ name: `RULES ${group}`, chars: JSON.stringify(lines).length })
-    for (const [role, g] of Object.entries(RULES_GROUP)) if (g === group) roles.add(role)
-  }
-  if (recent.length) {
-    blocks.push({ name: 'RECENT_RUNS readiness', chars: JSON.stringify(recent).length })
-    roles.add('readiness')
-  }
-  const total = blocks.reduce((a, b) => a + b.chars, 0)
-  return { blocks, total, roles: roles.size, line: `Context added by learning: ${kChars(total)} chars across ${roles.size} roles` }
 }

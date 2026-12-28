@@ -12,7 +12,7 @@ moves to a cheaper model.
 | `analysis` | `sonnet` | Gathers evidence with `file:line` for a question the main session asked | Decide pass/fail of a review, code quality, an architecture question |
 | `judgment` | `opus` | The builder that takes over a failed plan, and the first builder of a plan that changes or deviates from an invariant (`preserves` starts on `build`) | — |
 | `build` | `sonnet` | Writes the code of one plan on its own branch (`orch-builder`) | Review its own work, merge, message the coordinator |
-| `review` | `sonnet` | Validates: the checkers, the verifier, the security and UI validators, the reviewer | Run on Haiku — install and sync refuse it |
+| `review` | `sonnet` | Validates: the checkers, the verifier, the security and UI validators | Run on Haiku — install and sync refuse it |
 
 `inherit` means the main session's model. `models.judgment` may not inherit (INV-1, `docs/brain/invariants.md`): it
 names a model (default `opus`), and install and sync refuse `inherit` and any Haiku value for it. An unset `review`
@@ -25,17 +25,15 @@ builder on `judgment` (`docs/agent/orchestrator.md`, "The run"); its failure par
 | `.claude/agents/git-agent.md` | mechanical (`omitClaudeMd`) | commit message prep |
 | `.claude/skills/github-sync/SKILL.md` (forked) | mechanical | session start |
 | `.claude/skills/techdebt/SKILL.md` (forked) | analysis | `/techdebt`, before a PR |
-| `/docs-refresh` agent call | analysis | `/docs-refresh` |
 | `.claude/agents/orch-builder.md` | build (escalation: judgment) | `scripts/run-plans.mjs` (one headless `claude -p` call per build) |
-| `.claude/agents/plan-reviewer.md` | `orchestrator.reviewerModel` (never Haiku) | `scripts/run-plans.mjs`, `/ship` Phase 2 with `review.ship` = `reviewer`, the kit's agent eval |
+| `.claude/agents/run-tester.md` | `orchestrator.testerModel` (never Haiku) | `scripts/run-plans.mjs`, once on the finished run |
 | `.claude/agents/orch-check-plan.md`, `orch-check-bugs.md`, `orch-check-rules.md`, `orch-verify.md` | review | `/review-it`, `/ship` Phase 2 (checker review on a plan branch; the re-check is `orch-verify` only) |
 | `.claude/agents/orch-security.md` | review | `/review-it` and `/ship` Phase 2 (sensitive paths only) |
 | `.claude/agents/orch-ui.md` | review | `[ui]` cards no script can check |
-| `.claude/agents/skill-judge.md` | review | the nightly skill improver |
 | `.claude/agents/styleqa-reviewer.md` | review | `/styleqa` (`.claude/skills/styleqa/SKILL.md`): reads one page's screenshots, at most 3 at once |
 
 Shared contract of the role agents: `docs/agent/agent-roles.md`. Stays on the main model: `/plan` and its Architect +
-PM review, `/review`, `/fix`, `/security`, all code writing outside a run (`take-plan`), and every verdict.
+PM review, the light review, bug fixes, all code writing outside a run (`take-plan`), and every verdict.
 
 ## Rules
 

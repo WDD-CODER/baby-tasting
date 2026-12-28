@@ -23,7 +23,7 @@ import { proc, launcherArgs } from './proc.mjs'
 import { createHash } from 'crypto'
 import { resolve, dirname, join, basename } from 'path'
 import { fileURLToPath } from 'url'
-import { ports } from './slot.mjs'
+import { ports, portsOf, readValidating, endValidating } from './slot.mjs'
 import { frontendCommand } from './fe-command.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -169,7 +169,7 @@ export const isChainProc = (p) => Boolean(p) && CHAIN_NAME.test(p.name) && (CHAI
 export const isDevServer = (cmd) => DEV_SERVER.test(cmd)
 
 /** This process and its ancestors: never part of a chain we kill. */
-function selfLine(table) {
+export function selfLine(table) {
   const set = new Set()
   let cur = table.get(process.pid)
   for (let i = 0; cur && i < 64; i++) {
@@ -401,11 +401,48 @@ function otherHarnessPids(root) {
   return out
 }
 
+/**
+ * Ends a slot's validating state from outside the slot: stops its servers (folder `path`, its own ports) and removes
+ * .worktree-validating. Returns { branch, lines } (branch null when the slot was not validating).
+ */
+export function endSlotValidation(path) {
+  const held = readValidating(path)
+  if (!held) return { branch: null, lines: [] }
+  const lines = stopSlotServers({ root: path, slotPorts: portsOf(path) })
+  endValidating(path)
+  return { branch: held.branch, lines }
+}
+
+/**
+ * Stops the validating slots that are idle (D14), given `listSlots()` output. A slot with `.worktree-plan` is busy and
+ * never touched. `merged(slot)` true stops a slot at once (its branch shipped). Without it, `exceptPath` names the slot
+ * about to serve: every other validating slot is stopped, except one with unanswered cards, which is returned in `asks`
+ * (the caller asks the Human instead of stopping it). `stop` is injectable for tests.
+ */
+export function stopIdleValidating({ slots, exceptPath = null, merged = null, stop = endSlotValidation }) {
+  const stopped = []
+  const asks = []
+  const same = (a, b) => String(a).replace(/\\/g, '/').replace(/\/+$/, '') === String(b).replace(/\\/g, '/').replace(/\/+$/, '')
+  for (const s of slots) {
+    if (!s.validating || s.plan) continue
+    if (exceptPath && same(s.path, exceptPath)) continue
+    if (merged && merged(s)) {
+      stopped.push({ slot: s.slot, branch: s.validating.branch, why: 'its branch is merged', ...stop(s.path) })
+      continue
+    }
+    if (merged) continue
+    if (s.validating.cards) asks.push({ slot: s.slot, branch: s.validating.branch })
+    else stopped.push({ slot: s.slot, branch: s.validating.branch, why: 'idle', ...stop(s.path) })
+  }
+  return { stopped, asks }
+}
+
 // --- stop / sweep --------------------------------------------------------------------------
 
 /**
- * Stop a slot's servers: recorded chains (still the same process), any dev server on the slot's own ports,
- * and every other dev chain in the slot folder - orphans included. Another harness's chain that still
+ * Stop a slot's servers: recorded chains (still the same process), a dev server of this folder on the slot's own
+ * ports (one another folder started on the same port number is left alone, named), and every other dev chain in the
+ * slot folder - orphans included. Another harness's chain that still
  * serves a port is left alone. Every kill is from the chain root. Returns log lines.
  */
 export function stopSlotServers({ root = repoRoot, slotPorts = ports() } = {}) {
@@ -435,7 +472,10 @@ export function stopSlotServers({ root = repoRoot, slotPorts = ports() } = {}) {
       const st = portState(port, { root, table, lst })
       if (!st.pid) continue
       if (st.foreign) lines.push(`left PID ${st.pid} on port ${port} alone - not a dev server (${short(st.cmd)})`)
-      else add(st.pid, `port ${port}`)
+      // Only a server this folder started: a dev server of another folder on the same port number (another project
+      // with the same port bases, a test's scratch slot named like a real one) is never stopped from here.
+      else if (st.ours) add(st.pid, `port ${port}`)
+      else lines.push(`left PID ${st.pid} on port ${port} alone - a dev server this folder did not start (${short(st.cmd)})`)
     }
   }
   for (const c of chains) {

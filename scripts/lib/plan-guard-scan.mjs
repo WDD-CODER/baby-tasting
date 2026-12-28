@@ -1,10 +1,14 @@
 /**
  * The code a plan prescribes, run through the project's commit guards before any builder starts: a plan that asks for a
- * line a guard blocks would be built and then refused at the commit. Pure: callers pass the plan text and the guards.
+ * line a guard blocks would be built and then refused at the commit. planGuardHits is pure: callers pass the
+ * plan text and the guards (commitGuards loads them).
  *
  * Prescribed code = every fenced code block (except a ```scope block, which holds paths) and every inline code span of
  * the plan's other lines. Prose is never scanned, so "never log the token" parks nothing.
  */
+import { existsSync, readFileSync, readdirSync } from 'fs'
+import { join } from 'path'
+import { pathToFileURL } from 'url'
 
 // Sections that describe a plan (the fault it fixes, how it is checked, what it leaves out, what happened) quote code;
 // they never tell the builder to write it, so their code is not prescribed.
@@ -42,6 +46,25 @@ export function prescribedSnippets(planText, { all = false } = {}) {
       const before = lines[i].slice(Math.max(0, m.index - 40), m.index).replace(/`[^`\n]*`/g, ' ')
       if (/[(=]/.test(m[1]) && !NEGATED.test(before)) out.push({ planLine: i + 1, code: m[1] })
     }
+  }
+  return out
+}
+
+/**
+ * The commit guards of a scripts folder: [{ name, mod }] for every `pre-commit-*.mjs` that exports `scanGuardText`. The
+ * file's text is read first: a hook without that export is a script that does its work when loaded (it may change staged
+ * files, or end the process), so it is never imported. One that cannot be loaded is the commit hook's business.
+ */
+export async function commitGuards(dir) {
+  const names = existsSync(dir) ? readdirSync(dir).filter((n) => /^pre-commit-.+\.mjs$/.test(n)).sort() : []
+  const out = []
+  for (const name of names) {
+    try {
+      const file = join(dir, name)
+      if (!/\bexport\b[^;=(]*\bscanGuardText\b/.test(readFileSync(file, 'utf8'))) continue
+      const mod = await import(pathToFileURL(file).href)
+      if (typeof mod.scanGuardText === 'function') out.push({ name, mod })
+    } catch { /* see above */ }
   }
   return out
 }

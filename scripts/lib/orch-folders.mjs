@@ -4,7 +4,7 @@
  * scripts/orch-state.mjs (`worktree`, `release`); every function takes its folders and commands as arguments, so tests
  * can run them in a scratch repository.
  */
-import { existsSync, writeFileSync, unlinkSync, realpathSync, readFileSync, mkdirSync, rmSync, renameSync } from 'fs'
+import { existsSync, writeFileSync, unlinkSync, realpathSync, readFileSync, mkdirSync, rmSync, renameSync, statSync } from 'fs'
 import { createHash } from 'crypto'
 import { spawnSync } from 'child_process'
 import { join } from 'path'
@@ -46,11 +46,55 @@ export function removeFolder(folder) {
   }
 }
 
+/**
+ * A command result ({ status, out, err, error?, signal? }) of a command that did not run to its end (it could not start:
+ * low memory, no such folder; or it was killed) gets status 1, an `err` that says why — never '' — and `startError`.
+ * Any other result is returned with its own fields.
+ */
+export function withStartFailure({ error, signal, ...r }, cmd = 'git') {
+  if (!error && r.status !== null) return r
+  const why = error ? `${cmd} failed to run: ${error.code ?? 'error'} (${String(error.message ?? error).split('\n')[0]})` : `${cmd} was killed by ${signal ?? 'an unknown signal'}`
+  return { ...r, status: r.status ?? 1, out: r.out ?? '', err: [r.err, why].filter(Boolean).join(' — '), startError: true }
+}
+
 const run = (cwd, cmd, args) => {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: process.platform === 'win32' && cmd !== 'git' })
-  return { status: r.status ?? 1, out: (r.stdout ?? '').replace(/\r?\n+$/, ''), err: (r.stderr ?? '').trim() }
+  return withStartFailure({ status: r.status, out: (r.stdout ?? '').replace(/\r?\n+$/, ''), err: (r.stderr ?? '').trim(), error: r.error, signal: r.signal }, cmd)
 }
 const git = (cwd, ...a) => run(cwd, 'git', a)
+
+/**
+ * A worktree folder git no longer lists (its .git file is gone, or its entry was pruned) is made again on `branch`, the
+ * way a left-over builder folder is: removed (or renamed aside), then added. Nothing is touched without `root`, when git
+ * lists the folder, when it holds a repository of its own, or when `git worktree list` fails (nothing is removed on a
+ * guess). Returns { ok: true, repaired, line? } or { ok: false, error }.
+ */
+export function repairWorktree(root, folder, branch) {
+  if (!root) return { ok: true, repaired: false }
+  const listed = () => {
+    const r = git(root, 'worktree', 'list', '--porcelain')
+    if (r.status !== 0) return { error: `git worktree list failed: ${r.err || r.out || `exit ${r.status}`}` }
+    return { yes: r.out.split('\n').some((l) => l.startsWith('worktree ') && samePath(l.slice(9).trim(), folder)) }
+  }
+  const dotGit = join(folder, '.git')
+  let now = listed()
+  if (now.error) return { ok: false, error: now.error }
+  if (existsSync(dotGit) && (now.yes || statSync(dotGit).isDirectory())) return { ok: true, repaired: false }
+  // A folder whose .git file is gone stays listed (prunable) until git prunes its entry.
+  git(root, 'worktree', 'prune')
+  now = listed()
+  if (now.error) return { ok: false, error: now.error }
+  if (now.yes) return existsSync(dotGit) ? { ok: true, repaired: false } : { ok: false, error: `git still lists ${folder} (locked?), but it has no .git file` }
+  let how = 'it was gone'
+  if (existsSync(folder)) {
+    const gone = removeFolder(folder)
+    if (!gone.ok && !gone.aside) return { ok: false, error: `${folder} is no longer a git worktree and could not be removed or renamed: ${gone.error}` }
+    how = gone.ok ? 'the old folder was removed' : `the old folder was renamed to ${gone.aside}`
+  }
+  const add = git(root, 'worktree', 'add', '--quiet', folder, branch)
+  if (add.status !== 0) return { ok: false, error: `git worktree add ${folder} ${branch}: ${add.err || add.out}` }
+  return { ok: true, repaired: true, line: `added ${folder} again on ${branch}: git no longer listed it (${how})` }
+}
 
 export const lockFile = (pm) => (pm === 'pnpm' ? 'pnpm-lock.yaml' : 'package-lock.json')
 
@@ -205,14 +249,15 @@ export const sleepSync = (ms) => {
 /**
  * `git fetch` and `git push` retried: up to `tries` runs, `delayMs` apart, only while the error is transient
  * (TRANSIENT_GIT_RE). Any other command, or any other error, is answered by its first run. `exec(cwd, args)` and
- * `sleep(ms)` are injectable for tests. Returns the last { status, out, err }.
+ * `sleep(ms)` are injectable for tests. Returns the last { status, out, err } (through withStartFailure).
  */
 export function retryGit(cwd, args, { exec = (c, a) => git(c, ...a), sleep = sleepSync, tries = 3, delayMs = 5000 } = {}) {
   const retryable = args[0] === 'fetch' || args[0] === 'push'
-  let r = exec(cwd, args)
+  const once = () => withStartFailure(exec(cwd, args))
+  let r = once()
   for (let i = 1; retryable && r.status !== 0 && i < tries && TRANSIENT_GIT_RE.test(`${r.err}\n${r.out}`); i++) {
     sleep(delayMs)
-    r = exec(cwd, args)
+    r = once()
   }
   return r
 }
@@ -234,7 +279,10 @@ export const SCOPE_ANSWER_SUBJECT_RE = /^plan\(\d+\): scope \+ .+ — the answer
  * commit leaves the folder as it is. Returns { ok: true, dropped: [sha] } or { ok: false, why }.
  */
 export function dropScopeCommitsOnRef(folder, ref) {
-  const shas = git(folder, 'rev-list', `${ref}..HEAD`).out.split('\n').filter(Boolean)
+  const list = git(folder, 'rev-list', `${ref}..HEAD`)
+  // A rev-list that failed says nothing about the folder's commits.
+  if (list.status !== 0) return { ok: false, why: `git rev-list ${ref}..HEAD failed: ${(list.err || list.out || `exit ${list.status}`).split('\n')[0]}` }
+  const shas = list.out.split('\n').filter(Boolean)
   if (!shas.length) return { ok: false, why: `no commit of its own beyond ${ref}` }
   for (const sha of shas) {
     const short = sha.slice(0, 8)

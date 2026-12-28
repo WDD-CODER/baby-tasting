@@ -118,6 +118,30 @@ export function checkPlanArch({ planPath, planText, scopeGlobs, registry, tracke
   return { ok: true, lines: [`ARCH: ok ${ids.length ? ids.join(', ') : 'INV-none'}`] }
 }
 
+/**
+ * The `## Architecture Impact` rows a scope extension needs (KIT-FIXES item 7: a server file added to a plan's scope by
+ * an answer made the next dry run refuse for missing INV rows). For each invariant the new `paths` touch that the plan
+ * has no row for, one `- INV-n: preserves — …` row naming the ask, so the review checks the rule holds. A plan without
+ * the section is left as it is (grandfathered or not yet written). Returns { text, added }.
+ */
+export function withInvRows(planText, { paths = [], registryText = '', id = '' }) {
+  const text = String(planText)
+  const impact = parseArchImpact(text)
+  if (!impact.present || !paths.length || !registryText) return { text, added: [] }
+  const have = new Set(impact.entries.map((e) => e.id))
+  const hit = affectedInvariants(paths, parseInvariants(registryText).invariants, paths).filter((inv) => !have.has(inv.id))
+  if (!hit.length) return { text, added: [] }
+  const rows = hit.map((inv) => `- ${inv.id}: preserves — ${inv.title}: ${paths.join(', ')} joined the scope by the answer to ask ${id}; the change keeps this rule (the review checks it)`)
+  const m = text.match(/^## Architecture Impact[^\n]*\n/m)
+  const at = m.index + m[0].length
+  const rest = text.slice(at)
+  // After the section's last row (or its heading): the next `## ` heading ends it.
+  const end = rest.search(/^## /m)
+  const body = end === -1 ? rest : rest.slice(0, end)
+  const tail = end === -1 ? '' : rest.slice(end)
+  return { text: `${text.slice(0, at)}${body.trimEnd()}\n${rows.join('\n')}\n${tail ? `\n${tail}` : ''}`, added: rows }
+}
+
 /** --arch --diff warnings for changed files: an invariant touched with no entry in the active plan. */
 export function diffArchWarnings({ changedFiles, registry, planText }) {
   const entries = planText ? new Set(parseArchImpact(planText).entries.map((e) => e.id)) : new Set()

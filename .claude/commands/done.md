@@ -16,37 +16,7 @@ Do not Read .claude/todo.md in full.
 2. Run `node scripts/todo-query.mjs open` (add `--plan NNN` when the job maps to a known plan) and find matching open `[ ]` items — and the plan's Atomic Sub-tasks (same IDs when present).
 3. Read the plan's Done-when tags (`job-validation.md` Path B). A `[ui]` item counts as agent-checked when its own e2e test passes (the project's e2e command, `commands.e2e` — servers up first) — evidence `✓ [ui] {item} — {test} → pass; screenshot {path}`; a failing or unscriptable one falls back to `[human]` and gets a card (`job-validation.md` Tier 1b). **All `[auto]`/`[ui]`:** run each check, print the `VERIFIED BY AGENT` block (raw command + output), mark with `node scripts/todo-query.mjs mark --line N[,N…] --auto-verified` (plan file only inside a `wt-N` slot), run step 4's archive, and **do not wait**. **Any `[human]`/untagged item:** first run "Servers first" (`job-validation.md`: start the servers — `node scripts/slot-serve.mjs` in a slot — and make every page URL in the cards answer; no app check → no servers), then print `VERIFIED BY AGENT` on top (if any `[auto]`), then the close-out block (HOW TO VALIDATE with a card for only the `[human]` items, then JOB DONE) and **wait** (unless the Human’s invoking message already contains a validation phrase: `done` / `mark done` / `mark it` / `verified` / `approved` / `LGTM for this job`):
 
-```text
-HOW TO VALIDATE - {N} checks on {P} places
-Reply any time, page by page: ok: <numbers> | failed: <numbers> <what you saw> | done | not yet | verify
-Open all pages (paste in PowerShell):
-Start-Process "{url 1}"; Start-Process "{url 2}"
-==========================================================
-
-PAGE: {Page name}
-URL:  {full URL}
-
-[1] {plain title}
-    Before: {only when needed}
-    Do:
-      a) {action}, paste:
-         {exact value, alone on its line}
-    Expect: {success}
-    Fail:   {only when needed}
-
-[2] …
-
-==========================================================
-
-PLACE: {exact window}
-
-[3] …
-
-JOB DONE — awaiting your validation
-Matched todos (still [ ]):
-  - …
-Reply: ok: <numbers>  |  failed: <numbers>  |  done  |  not yet  |  verify  |  edit list
-```
+The block to print, in this order: HOW TO VALIDATE (`docs/agent/job-validation.md` → Format), then JOB DONE with the matched todos (same file, Path B).
 
 Card rules: `docs/agent/job-validation.md` → **Format** and **Card rules** (plain terminal text, grouped by place in click order, numbers run on; every value to type alone on its own line, in English unless it is literal app-language data). Never omit HOW TO VALIDATE (use a one-line no-user-visible-effect note if needed). No `/ship`, PR or merge until the Human answered.
 

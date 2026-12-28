@@ -45,6 +45,12 @@ export function ports() {
   return { fe: 4200 + n, be: 3000 + n }
 }
 
+/** { fe, be } ports of the slot folder at `path` (from its folder name), or null when it is not a slot folder. */
+export function portsOf(path) {
+  const m = basename(String(path).replace(/[\\/]+$/, '')).match(/-wt-(\d+)$/)
+  return m ? { fe: 4200 + Number(m[1]), be: 3000 + Number(m[1]) } : null
+}
+
 /** The plan a branch named <type>/NNN-<slug> works on (an open plans/…/NNN-*.plan.md in that checkout), or null. */
 export function branchPlanPath(branch, cwd) {
   const m = (branch || '').match(/^[\w.-]+\/(\d{3})-/)
@@ -91,8 +97,8 @@ export function scopedPlanPath(branch = git(['branch', '--show-current'])) {
 export function readValidating(path) {
   const file = join(path, '.worktree-validating')
   if (!existsSync(file)) return null
-  const [branch, at, sha] = readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.trim())
-  return branch ? { branch, at: at || null, sha: sha || null } : null
+  const [branch, at, sha, cards] = readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.trim())
+  return branch ? { branch, at: at || null, sha: sha || null, cards: cards === 'cards' } : null
 }
 
 /** A branch name the validating state accepts: no leading dash, no "..", only safe characters (it reaches git). */
@@ -105,9 +111,10 @@ export function refProblem(branch) {
 /**
  * Serves a branch in an idle slot: fetch origin/<branch>, check it out detached, write .worktree-validating. Refuses a
  * busy slot (.worktree-plan), a slot that already validates, and a dirty one (`.worktree-*` files do not count).
- * Returns { ok, sha } or { ok: false, error }. `now` is the ISO time to record.
+ * `cards: true` records (4th line) that the Human still has cards to answer for this slot. Returns { ok, sha } or
+ * { ok: false, error }. `now` is the ISO time to record.
  */
-export function startValidating({ path, branch, now = new Date().toISOString() }) {
+export function startValidating({ path, branch, now = new Date().toISOString(), cards = false }) {
   const bad = refProblem(branch)
   if (bad) return { ok: false, error: bad }
   const run = (...a) => {
@@ -128,7 +135,7 @@ export function startValidating({ path, branch, now = new Date().toISOString() }
   const c = run('checkout', '--quiet', '--detach', `origin/${branch}`)
   if (!c.ok) return { ok: false, error: `git checkout --detach origin/${branch}: ${c.out}` }
   const sha = run('rev-parse', 'HEAD').out
-  writeFileSync(join(path, '.worktree-validating'), `${branch}\n${now}\n${sha}\n`)
+  writeFileSync(join(path, '.worktree-validating'), `${branch}\n${now}\n${sha}\n${cards ? 'cards\n' : ''}`)
   return { ok: true, sha }
 }
 
@@ -166,7 +173,7 @@ export function listSlots() {
       const planFile = join(e.path, '.worktree-plan')
       const plan = existsSync(planFile) ? readFileSync(planFile, 'utf8').replace(/\r?\n+$/, '').trim() || null : null
       const v = readValidating(e.path)
-      return { slot: Number(m[1]), path: e.path, branch: e.detached ? null : e.branch, detached: e.detached, plan, validating: v ? { branch: v.branch, at: v.at } : null }
+      return { slot: Number(m[1]), path: e.path, branch: e.detached ? null : e.branch, detached: e.detached, plan, validating: v ? { branch: v.branch, at: v.at, sha: v.sha, cards: v.cards } : null }
     })
     .filter(Boolean)
     .sort((a, b) => a.slot - b.slot)

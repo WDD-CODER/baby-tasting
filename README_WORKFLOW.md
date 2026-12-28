@@ -53,8 +53,8 @@ Rules of thumb:
 ## What retired
 
 Team Leader as execution dispatcher, the Architect and Product Manager agent personas (their work is the
-Planner's review in `/plan`), MemPalace, retired `/plan-implementation` and `/execute-it` (use `/feat` →
-`/plan` → Worker → `/review-it` instead), nightly-audit/reflect cron automation, end-of-session 14-phase agent.
+Planner's review in `/plan`), MemPalace, retired `/plan-implementation` and `/execute-it` (use `/plan` →
+Worker → `/review-it` instead), nightly-audit/reflect cron automation, end-of-session 14-phase agent.
 
 ## Plan files
 
